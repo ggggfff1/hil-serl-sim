@@ -116,8 +116,8 @@ class TrainConfig(DefaultTrainingConfig):
         # fake_env=True
         # env = GripperCloseEnv(env)
         if not fake_env:
-            # env = SpacemouseIntervention(env)
-            env = KeyBoardIntervention2(env)
+            env = SpacemouseIntervention(env)
+            # env = KeyBoardIntervention2(env)
             pass
         # env = RelativeFrame(env)
         # env = Quat2EulerWrapper(env)
