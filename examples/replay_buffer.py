@@ -19,7 +19,7 @@ from experiments.mappings import CONFIG_MAPPING
 
 FLAGS = flags.FLAGS
 
-flags.DEFINE_string("exp_name", "pick_cube_sim", "Name of experiment corresponding to folder.")
+flags.DEFINE_string("exp_name", "so101_pick_cube_sim", "Name of experiment corresponding to folder.")
 flags.DEFINE_string("pkl_file", None, "Path to pkl file (demo or buffer data).")
 flags.DEFINE_integer("start_episode", 0, "Start episode index to replay.")
 flags.DEFINE_integer("num_episodes", 1, "Number of episodes to replay.")

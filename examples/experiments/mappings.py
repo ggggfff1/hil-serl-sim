@@ -6,6 +6,7 @@ from experiments.egg_flip.config import TrainConfig as EggFlipTrainConfig
 # startear add
 from experiments.pick_cube_sim.config import TrainConfig as PickCubeTrainConfig
 from experiments.so101_pick_cube_sim.config import TrainConfig as So101PickCubeTrainConfig
+from experiments.so101_pick_cube_real.config import TrainConfig as So101PickCubeRealTrainConfig
 
 CONFIG_MAPPING = {
                 "ram_insertion": RAMInsertionTrainConfig,
@@ -14,4 +15,5 @@ CONFIG_MAPPING = {
                 "egg_flip": EggFlipTrainConfig,
                 "pick_cube_sim": PickCubeTrainConfig,
                 "so101_pick_cube_sim": So101PickCubeTrainConfig,
+                "so101_pick_cube_real": So101PickCubeRealTrainConfig,
                }
