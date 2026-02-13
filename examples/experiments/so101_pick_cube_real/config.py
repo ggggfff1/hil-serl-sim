@@ -1,0 +1,105 @@
+"""Experiment config for real SO-101 pick-cube task.
+
+Usage
+-----
+  # Record demos
+  cd examples
+  python record_demos.py --exp_name=so101_pick_cube_real --successes_needed=20
+
+  # Train
+  python train_rlpd.py --exp_name=so101_pick_cube_real ...
+
+Adjust ``EnvConfig`` below to match your hardware setup (serial port,
+camera device IDs, joint limits, etc.).
+"""
+
+import os
+from pathlib import Path
+import numpy as np
+
+from so101_env.envs.so101_env import DefaultSo101Config, So101Env
+from so101_env.envs.wrappers import KeyBoardIntervention, HumanClassifierWrapper
+from serl_launcher.wrappers.serl_obs_wrappers import SERLObsWrapper
+from serl_launcher.wrappers.chunking import ChunkingWrapper
+
+from examples.experiments.config import DefaultTrainingConfig
+
+
+# ======================================================================
+#  Environment configuration
+# ======================================================================
+
+class EnvConfig(DefaultSo101Config):
+    """Hardware-specific config — edit to match your setup."""
+
+    # ---- Robot ----
+    SERIAL_PORT = "/dev/ttyACM0"
+    # Use existing calibration: calibration_fpath = CALIBRATION_DIR / f"{ROBOT_ID}.json"
+    CALIBRATION_DIR = str(Path.home() / ".cache/huggingface/lerobot/calibration/robots/hil_follower")
+    ROBOT_ID = "my_follower_arm"    # loads my_follower_arm.json from CALIBRATION_DIR
+
+    # ---- Cameras ----
+    # Two OpenCV cameras.  Use `v4l2-ctl --list-devices` to find device IDs.
+    CAMERAS = {
+        "front": {"device_id": 0, "dim": (640, 480), "fps": 30},
+        "wrist": {"device_id": 2, "dim": (640, 480), "fps": 30},
+    }
+    IMAGE_CROP = {
+        # "wrist_1": lambda img: img[100:400, 150:550],
+        # "wrist_2": lambda img: img[100:400, 150:550],
+    }
+
+    # ---- Joints ----
+    # HOME_QPOS is in **normalized** space (NOT radians).
+    # lerobot joints 0-4: [-100, 100], gripper (joint 5): [0, 100].
+    # [0, 0, 0, 0, 0, 50] = all arm joints at mid-range, gripper half-open.
+    # Adjust these to a safe rest pose for your specific setup.
+    HOME_QPOS_NORMALIZED = np.asarray([0.0, -90.0, 100.0, 60.0, -50.0, 60.0])
+
+    ACTION_SCALE = np.asarray([0.05, 0.05, 0.05, 0.08, 0.08, 0.2])
+
+    JOINT_LIMITS_LOW = np.asarray([-2.1, -3.1, 0.0, -1.375, -1.57, -0.15])
+    JOINT_LIMITS_HIGH = np.asarray([2.1, 0.0, 3.1, 1.475, 3.1, 1.5])
+    JOINT_SIGNS = np.ones(6)
+
+    # ---- Environment ----
+    MAX_EPISODE_LENGTH = 1000
+    DISPLAY_IMAGE = True
+    DISPLAY_SIZE = (480, 480)  # 每个相机的显示尺寸 (width, height)
+    RESET_STEPS = 50
+
+
+# ======================================================================
+#  Training configuration
+# ======================================================================
+
+class TrainConfig(DefaultTrainingConfig):
+    image_keys = ["front", "wrist"]
+    classifier_keys = ["front", "wrist"]
+    proprio_keys = ["joint_pos", "joint_delta"]
+
+    buffer_period = 1000
+    checkpoint_period = 5000
+    steps_per_update = 50
+    encoder_type = "resnet-pretrained"
+    setup_mode = "single-arm-fixed-gripper"
+
+    def get_environment(self, fake_env=False, save_video=False, classifier=False):
+        env = So101Env(
+            hz=15,
+            fake_env=fake_env,
+            save_video=save_video,
+            config=EnvConfig(),
+        )
+
+        if not fake_env:
+            env = KeyBoardIntervention(env)
+
+        env = SERLObsWrapper(env, proprio_keys=self.proprio_keys)
+        env = ChunkingWrapper(env, obs_horizon=1, act_exec_horizon=None)
+
+        if classifier:
+            # 真人录制 demo 时用人标注成功/失败，不用 ML classifier
+            env = HumanClassifierWrapper(env)
+
+        return env

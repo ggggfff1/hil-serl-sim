@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""
+Replay script: Load saved buffer data and replay actions on the REAL SO-101 robot
+"""
+
+import sys
+sys.path.insert(0, '../../../')
+
+import os
+import glob
+import pickle as pkl
+import numpy as np
+import time
+from absl import app, flags
+from natsort import natsorted
+import cv2
+
+from experiments.mappings import CONFIG_MAPPING
+
+FLAGS = flags.FLAGS
+
+flags.DEFINE_string("exp_name", "so101_pick_cube_real", "Name of experiment corresponding to folder.")
+flags.DEFINE_string("pkl_file", None, "Path to pkl file (demo or buffer data).")
+flags.DEFINE_integer("start_episode", 0, "Start episode index to replay.")
+flags.DEFINE_integer("num_episodes", 1, "Number of episodes to replay.")
+flags.DEFINE_boolean("save_video", False, "Save replay video from camera images.")
+flags.DEFINE_string("video_path", "./replay_videos", "Path to save replay videos.")
+flags.DEFINE_float("replay_speed", 1.0, "Replay speed multiplier (1.0 = normal speed).")
+flags.DEFINE_boolean("show_rewards", True, "Display rewards during replay.")
+flags.DEFINE_boolean("display_cameras", True, "Display real-time camera feed.")
+
+
+def print_green(x):
+    return print("\033[92m {}\033[00m".format(x))
+
+
+def print_yellow(x):
+    return print("\033[93m {}\033[00m".format(x))
+
+
+def load_pkl_data(pkl_file):
+    """Load transitions from a pkl file (demo or buffer data)
+    
+    Args:
+        pkl_file: Path to pkl file
+    
+    Returns:
+        List of transitions
+    """
+    if not os.path.exists(pkl_file):
+        raise ValueError(f"Pkl file does not exist: {pkl_file}")
+    
+    print_green(f"Loading pkl file: {pkl_file}")
+    with open(pkl_file, "rb") as f:
+        transitions = pkl.load(f)
+    
+    print_green(f"Total transitions loaded: {len(transitions)}")
+    return transitions
+
+
+def split_into_episodes(transitions):
+    """Split transitions into episodes
+    
+    Args:
+        transitions: List of transitions
+    
+    Returns:
+        List of episodes, each episode is a list of transitions
+    """
+    episodes = []
+    current_episode = []
+    
+    for transition in transitions:
+        current_episode.append(transition)
+        
+        # Episode ends when done is True
+        if transition.get('dones', False):
+            episodes.append(current_episode)
+            current_episode = []
+    
+    # If there's an incomplete episode at the end
+    if len(current_episode) > 0:
+        episodes.append(current_episode)
+    
+    return episodes
+
+
+def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video=False, video_path=None, episode_idx=0, display_cameras=True):
+    """Replay an episode on the real SO-101 robot
+    
+    Args:
+        env: Real SO-101 environment instance
+        episode: List of transitions
+        replay_speed: Playback speed multiplier
+        show_rewards: Whether to display rewards
+        save_video: Whether to save video from camera images
+        video_path: Path to save videos
+        episode_idx: Episode index
+        display_cameras: Whether to display camera feeds
+    """
+    print_yellow(f"\n{'='*60}")
+    print_yellow(f"Replaying Episode {episode_idx} (Length: {len(episode)} steps)")
+    print_yellow(f"{'='*60}\n")
+    
+    # Reset environment
+    obs, _ = env.reset()
+    
+    # Video saving setup (save from camera images)
+    video_writers = {}
+    if save_video:
+        os.makedirs(video_path, exist_ok=True)
+        # Create a video writer for each camera
+        if "images" in obs:
+            for cam_key, img in obs["images"].items():
+                video_file = os.path.join(video_path, f"episode_{episode_idx:04d}_{cam_key}.mp4")
+                h, w = img.shape[:2]
+                fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+                fps = 15  # Real robot typically runs at 15Hz
+                video_writers[cam_key] = cv2.VideoWriter(video_file, fourcc, fps, (w, h))
+                print_green(f"Saving {cam_key} video to: {video_file}")
+    
+    total_reward = 0.0
+    step_delay = 1.0 / 15.0 / replay_speed  # 15Hz control frequency
+    
+    for step_idx, transition in enumerate(episode):
+        # Get saved action
+        action = transition['actions']
+        reward = transition['rewards']
+        done = transition['dones']
+        
+        # Execute action on real robot
+        obs, _, _, _, info = env.step(action)
+        
+        # Display camera images
+        if display_cameras and "images" in obs:
+            # Concatenate images horizontally for display
+            imgs_to_show = []
+            for cam_key, img in obs["images"].items():
+                # Resize for display
+                img_display = cv2.resize(img, (256, 256))
+                # Convert RGB to BGR for OpenCV
+                img_bgr = cv2.cvtColor(img_display, cv2.COLOR_RGB2BGR)
+                imgs_to_show.append(img_bgr)
+            
+            if imgs_to_show:
+                combined = np.concatenate(imgs_to_show, axis=1)
+                cv2.imshow("SO-101 Camera Feed", combined)
+                cv2.waitKey(1)
+        
+        # Save video frames
+        if save_video and "images" in obs:
+            for cam_key, img in obs["images"].items():
+                if cam_key in video_writers:
+                    # Convert RGB to BGR for video
+                    img_bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+                    video_writers[cam_key].write(img_bgr)
+        
+        # Display information
+        total_reward += reward
+        if show_rewards:
+            print(f"Step {step_idx + 1}/{len(episode)}: "
+                  f"Reward: {reward:.3f}, "
+                  f"Total Reward: {total_reward:.3f}, "
+                  f"Done: {done}")
+        
+        # Control playback speed
+        time.sleep(step_delay)
+        
+        # If episode ends
+        if done:
+            print_green(f"\nEpisode {episode_idx} completed!")
+            print_green(f"Total steps: {step_idx + 1}")
+            print_green(f"Total reward: {total_reward:.3f}")
+            if 'succeed' in info:
+                print_green(f"Success: {info['succeed']}")
+            break
+    
+    # Release video writers
+    for cam_key, writer in video_writers.items():
+        writer.release()
+    if video_writers:
+        print_green(f"Videos saved successfully!")
+    
+    # Close camera display window
+    if display_cameras:
+        cv2.destroyAllWindows()
+    
+    return total_reward
+
+
+def main(_):
+    # Check parameters
+    if FLAGS.pkl_file is None:
+        raise ValueError("Please specify --pkl_file")
+    else:
+        pkl_file = os.path.abspath(FLAGS.pkl_file)
+    
+    # Load configuration
+    assert FLAGS.exp_name in CONFIG_MAPPING, f"Experiment {FLAGS.exp_name} not found."
+    config = CONFIG_MAPPING[FLAGS.exp_name]()
+    
+    # Create REAL robot environment
+    print_green("Initializing REAL SO-101 robot environment...")
+    print_yellow("WARNING: This will control the REAL robot!")
+    print_yellow("Make sure the robot is in a safe starting position.")
+    
+    user_confirm = input("Continue? (y/n): ").strip().lower()
+    if user_confirm != 'y':
+        print("Replay cancelled.")
+        return
+    
+    env = config.get_environment(
+        fake_env=False,  # Use REAL robot
+        save_video=False,  # We handle video saving from camera images
+        classifier=False,  # Classifier not needed for replay
+    )
+    
+    print_green("Real robot environment initialized successfully!")
+    
+    # Load pkl data
+    print_green("\nLoading pkl data...")
+    transitions = load_pkl_data(pkl_file)
+    
+    # Split into episodes
+    print_green("\nSplitting transitions into episodes...")
+    episodes = split_into_episodes(transitions)
+    print_green(f"Total episodes: {len(episodes)}")
+    
+    # Calculate episode range to replay
+    start_idx = FLAGS.start_episode
+    end_idx = min(start_idx + FLAGS.num_episodes, len(episodes))
+    
+    if start_idx >= len(episodes):
+        raise ValueError(f"start_episode ({start_idx}) >= total episodes ({len(episodes)})")
+    
+    print_yellow(f"\nReplaying episodes {start_idx} to {end_idx - 1}")
+    
+    # Replay episodes
+    total_rewards = []
+    for episode_idx in range(start_idx, end_idx):
+        total_reward = replay_episode(
+            env=env,
+            episode=episodes[episode_idx],
+            replay_speed=FLAGS.replay_speed,
+            show_rewards=FLAGS.show_rewards,
+            save_video=FLAGS.save_video,
+            video_path=FLAGS.video_path,
+            episode_idx=episode_idx,
+            display_cameras=FLAGS.display_cameras
+        )
+        total_rewards.append(total_reward)
+        
+        # Wait before playing next episode
+        if episode_idx < end_idx - 1:
+            print("\n准备 replay 下一条轨迹...")
+            print("按回车继续 (或 Ctrl+C 退出)...")
+            input()
+    
+    # Statistics
+    print_yellow(f"\n{'='*60}")
+    print_yellow("Replay Summary")
+    print_yellow(f"{'='*60}")
+    print_green(f"Episodes replayed: {len(total_rewards)}")
+    print_green(f"Average reward: {np.mean(total_rewards):.3f}")
+    print_green(f"Min reward: {np.min(total_rewards):.3f}")
+    print_green(f"Max reward: {np.max(total_rewards):.3f}")
+    
+    env.close()
+    print_green("\nReplay completed!")
+
+
+if __name__ == "__main__":
+    app.run(main)
+

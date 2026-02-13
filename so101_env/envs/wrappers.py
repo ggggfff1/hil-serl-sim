@@ -29,7 +29,7 @@ class KeyBoardIntervention(gym.ActionWrapper):
     ======  ===========  ====================
 
     ;       Toggle intervention mode (human vs. policy)
-    Enter   Toggle recording flag (for demo collection)
+    Enter   Start recording (1st) / End episode (2nd, triggers done + human judge)
     """
 
     def __init__(self, env, action_indices=None):
@@ -38,6 +38,7 @@ class KeyBoardIntervention(gym.ActionWrapper):
         self.action_indices = action_indices
         self.intervened = False
         self.recording = False
+        self.request_episode_done = False  # 2nd Enter: 请求结束 episode
         self.action_length = 1.0
         self.current_action = np.zeros(6, dtype=np.float64)
 
@@ -68,9 +69,27 @@ class KeyBoardIntervention(gym.ActionWrapper):
         if k is None:
             # Handle special keys
             if key == self._kb.Key.enter:
+                was_recording = self.recording
                 self.recording = not self.recording
-                status = "START" if self.recording else "STOP"
-                print(f"\n[Recording {status}]")
+                if self.recording:
+                    # 1st Enter: 开始采集
+                    print(f"\n[Recording START]")
+                    base = self.env
+                    while hasattr(base, "env"):
+                        base = base.env
+                    if hasattr(base, "curr_path_length"):
+                        base.curr_path_length = 0
+                        print("curr_path_length reset to 0")
+                    elif hasattr(base, "env_step"):
+                        base.env_step = 0
+                        print("env_step reset to 0")
+                else:
+                    # 2nd Enter: 结束 episode，下次 step 返回 done=True
+                    if was_recording:
+                        self.request_episode_done = True
+                        print("\n[Recording STOP] → 本轨迹结束，请评价 Success? (1/0)")
+                    else:
+                        print("\n[Recording STOP]")
             return
 
         if k in self._pos_keys:
@@ -129,6 +148,10 @@ class KeyBoardIntervention(gym.ActionWrapper):
         if replaced:
             info["intervene_action"] = new_action
         info["recording"] = self.recording
+        # 2nd Enter 请求结束：强制 done=True，触发 HumanClassifierWrapper
+        if self.request_episode_done:
+            done = True
+            self.request_episode_done = False
         return obs, rew, done, truncated, info
 
     def reset(self, **kwargs):

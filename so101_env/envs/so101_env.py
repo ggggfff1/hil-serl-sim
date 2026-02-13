@@ -39,21 +39,39 @@ from so101_env.camera.video_capture import VideoCapture
 class ImageDisplayer(threading.Thread):
     """Displays camera images in an OpenCV window from a background thread."""
 
-    def __init__(self, q, name):
+    def __init__(self, q, name, display_size=(480, 480)):
         super().__init__()
         self.queue = q
         self.daemon = True
         self.name = name
+        self.display_size = display_size
 
     def run(self):
         while True:
             img_dict = self.queue.get()
             if img_dict is None:  # sentinel to exit
                 break
-            frame = np.concatenate(
-                [cv2.resize(v, (256, 256)) for v in img_dict.values()],
-                axis=1,
-            )
+            
+            # 为每个相机添加标题
+            frames_with_labels = []
+            for cam_name, img in img_dict.items():
+                # 缩放到显示大小
+                print(img.shape)
+                img_resized = cv2.resize(img, self.display_size)
+                
+                # 添加相机名称标签
+                img_labeled = img_resized.copy()
+                cv2.putText(
+                    img_labeled, cam_name, 
+                    (10, 30), 
+                    cv2.FONT_HERSHEY_SIMPLEX, 
+                    1.0, (0, 255, 0), 2
+                )
+                frames_with_labels.append(img_labeled)
+            
+            # 横向拼接所有相机
+            frame = np.concatenate(frames_with_labels, axis=1)
+            
             try:
                 cv2.imshow(self.name, frame)
                 cv2.waitKey(1)
@@ -84,8 +102,8 @@ class DefaultSo101Config:
     # ---- Cameras ----
     # Each entry: {name: {"device_id": int|str, "dim": (w, h), "fps": int}}
     CAMERAS: Dict = {
-        "wrist_1": {"device_id": 0, "dim": (640, 480), "fps": 30},
-        "wrist_2": {"device_id": 2, "dim": (640, 480), "fps": 30},
+        "front": {"device_id": 0, "dim": (640, 480), "fps": 30},
+        "wrist": {"device_id": 2, "dim": (640, 480), "fps": 30},
     }
     IMAGE_CROP: dict = {}   # {cam_name: callable}
 
@@ -96,7 +114,7 @@ class DefaultSo101Config:
     # HOME_QPOS_NORMALIZED is in lerobot's normalized space:
     #   joints 0-4: [-100, 100],  gripper (joint 5): [0, 100]
     #   [0, 0, 0, 0, 0, 50] = all arm joints mid-range, gripper half-open
-    HOME_QPOS_NORMALIZED: np.ndarray = np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 50.0])
+    HOME_QPOS_NORMALIZED: np.ndarray = np.asarray([0.0, -90.0, 90.0, 0.0, 0.0, 50.0])
     ACTION_SCALE: np.ndarray = np.asarray([0.05, 0.05, 0.05, 0.08, 0.08, 0.2])
 
     # Joint limits in **radians** (from ILStudio defaults for SO-101)
@@ -222,7 +240,13 @@ class So101Env(gym.Env):
 
         if self.display_image:
             self.img_queue = queue.Queue()
-            self.displayer = ImageDisplayer(self.img_queue, "SO101 Cameras")
+            # 显示尺寸可在 EnvConfig 中配置
+            display_size = getattr(config, 'DISPLAY_SIZE', (480, 480))
+            self.displayer = ImageDisplayer(
+                self.img_queue, 
+                "SO101 Cameras", 
+                display_size=display_size
+            )
             self.displayer.start()
 
         if self.save_video:
@@ -484,6 +508,7 @@ class So101Env(gym.Env):
         to unexpected positions.
         """
         current_norm = self._read_joint_positions_normalized()
+        debug=self._read_joint_positions()
         target_norm = self._home_qpos_norm
         steps = max(self._reset_steps, 2)
         path = np.linspace(current_norm, target_norm, steps)
