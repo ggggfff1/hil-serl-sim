@@ -56,7 +56,7 @@ class ImageDisplayer(threading.Thread):
             frames_with_labels = []
             for cam_name, img in img_dict.items():
                 # 缩放到显示大小
-                print(img.shape)
+                #print(img.shape)
                 img_resized = cv2.resize(img, self.display_size)
                 
                 # 添加相机名称标签
@@ -613,3 +613,41 @@ class So101Env(gym.Env):
         """Handle Ctrl+C / kill to ensure disconnect."""
         self._safe_close_on_exit()
         raise SystemExit(0)
+
+
+# ---------------------------------------------------------------------------
+#  Leader teleop environment (absolute joint targets)
+# ---------------------------------------------------------------------------
+class So101LeaderEnv(So101Env):
+    """SO-101 env variant that accepts absolute joint targets (radians).
+
+    This is useful for leader-follower teleoperation where the leader provides
+    continuous joint positions that should directly drive the follower.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Action is absolute target in radians, not [-1, 1] delta
+        self.action_space = gym.spaces.Box(
+            low=self._qpos_min, high=self._qpos_max, dtype=np.float32
+        )
+
+    def step(self, action: np.ndarray):
+        """Execute one environment step with absolute joint targets."""
+        start_time = time.time()
+        action = np.clip(action, self._qpos_min, self._qpos_max)
+
+        # Hold the commanded target directly.
+        self._target_qpos = action.astype(np.float32)
+        self._send_joint_command(self._target_qpos)
+
+        self.curr_path_length += 1
+
+        dt = time.time() - start_time
+        time.sleep(max(0, (1.0 / self.hz) - dt))
+
+        obs = self._get_obs()
+        reward = 0
+        done = self.curr_path_length >= self.max_episode_length or self.terminate
+
+        return obs, reward, done, False, {"succeed": False}

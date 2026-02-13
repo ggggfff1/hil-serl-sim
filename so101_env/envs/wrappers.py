@@ -8,6 +8,33 @@ import numpy as np
 import gymnasium as gym
 
 
+def _wait_single_key_m_n(prompt: str) -> str:
+    """Wait for a single key press (m or n) without requiring Enter.
+    Returns 'm' or 'n'. Uses pynput to avoid Enter conflict with recording."""
+    from pynput import keyboard
+
+    result = [None]
+
+    def on_press(key):
+        if result[0] is not None:
+            return
+        try:
+            k = key.char.lower()
+            if k in ("m", "n"):
+                result[0] = k
+        except AttributeError:
+            pass
+
+    listener = keyboard.Listener(on_press=on_press)
+    listener.start()
+    print(prompt, end="", flush=True)
+    while result[0] is None:
+        time.sleep(0.03)
+    listener.stop()
+    print(result[0])
+    return result[0]
+
+
 # ======================================================================
 #  Keyboard intervention (pynput – works without a GLFW/MuJoCo window)
 # ======================================================================
@@ -159,6 +186,218 @@ class KeyBoardIntervention(gym.ActionWrapper):
         self.recording = False
         print("Environment reset. Press Enter to start recording...")
         return obs, info
+
+
+# ======================================================================
+#  SO-101 leader teleoperation (continuous joints)
+# ======================================================================
+
+class SO101LeaderIntervention(gym.ActionWrapper):
+    """Use an SO-101 leader arm to override the policy action.
+
+    The leader outputs continuous joint positions (normalized space). We convert
+    them to radians and pass absolute joint targets to the env step().
+
+    Recording / episode control:
+      Enter  Start recording (1st) / End episode (2nd)
+      ;      Toggle intervention mode (leader vs. policy)
+      m/n    Single key, no Enter: move leader to target (m) or skip (n)
+    """
+
+    def __init__(
+        self,
+        env,
+        leader_port: str,
+        leader_id: str,
+        leader_calibration_dir=None,
+        action_indices=None,
+    ):
+        super().__init__(env)
+
+        self.action_indices = action_indices
+        self.intervened = False
+        self.recording = False
+        self.request_episode_done = False
+
+        # Resolve base env for conversions
+        base_env = env
+        while hasattr(base_env, "env"):
+            base_env = base_env.env
+        if not hasattr(base_env, "_normalized_to_radians"):
+            raise AttributeError("SO101LeaderIntervention requires So101Env base.")
+
+        self._base_env = base_env
+        self._action_scale = np.asarray(base_env._action_scale, dtype=np.float32)
+        self._qpos_min = np.asarray(base_env._qpos_min, dtype=np.float32)
+        self._qpos_max = np.asarray(base_env._qpos_max, dtype=np.float32)
+        # Leader teleoperator (lerobot)
+        from pathlib import Path
+        from lerobot.teleoperators.so_leader import SO101Leader
+        from lerobot.teleoperators.so_leader.config_so_leader import SOLeaderTeleopConfig
+
+        leader_cfg = SOLeaderTeleopConfig(
+            port=leader_port,
+            id=leader_id,
+            calibration_dir=Path(leader_calibration_dir)
+            if leader_calibration_dir
+            else None,
+            use_degrees=False,  # keep normalized space for conversion
+        )
+        self._leader = SO101Leader(leader_cfg)
+        self._leader.connect()
+
+        self._motor_names = [
+            "shoulder_pan", "shoulder_lift", "elbow_flex",
+            "wrist_flex", "wrist_roll", "gripper",
+        ]
+        self._pending_move_leader_to_follower = False
+        # Keyboard listener for recording / intervention toggles
+        from pynput import keyboard
+
+        self._kb = keyboard
+        self.listener = keyboard.Listener(on_press=self._on_press)
+        self.listener.start()
+
+    # ---- callbacks ----
+
+    def _on_press(self, key):
+        if key == self._kb.Key.enter:
+            was_recording = self.recording
+            self.recording = not self.recording
+            if self.recording:
+                print("\n[Recording START]")
+                base = self.env
+                while hasattr(base, "env"):
+                    base = base.env
+                if hasattr(base, "curr_path_length"):
+                    base.curr_path_length = 0
+                    print("curr_path_length reset to 0")
+                elif hasattr(base, "env_step"):
+                    base.env_step = 0
+                    print("env_step reset to 0")
+            else:
+                if was_recording:
+                    self.request_episode_done = True
+                    print("\n[Recording STOP] → 本轨迹结束，请评价 Success? (1/0)")
+                else:
+                    print("\n[Recording STOP]")
+            return
+
+        try:
+            k = key.char.lower() if hasattr(key, "char") and key.char else None
+        except AttributeError:
+            k = None
+
+        if k == ";":
+            self.intervened = not self.intervened
+            print(f"\n[Intervention {'ON' if self.intervened else 'OFF'}]")
+            if not self.intervened:
+                # Sync policy target to current pose to avoid a sudden jump.
+                self._base_env._target_qpos = (
+                    self._base_env._read_joint_positions().astype(np.float32)
+                )
+            else:
+                # Request leader to move to follower pose (handled in step)
+                self._pending_move_leader_to_follower = True
+
+    def _read_leader_qpos_normalized(self) -> np.ndarray:
+        action_dict = self._leader.get_action()
+        return np.array(
+            [action_dict[f"{name}.pos"] for name in self._motor_names],
+            dtype=np.float64,
+        )
+
+    def _read_leader_qpos(self) -> np.ndarray:
+        normalized = self._read_leader_qpos_normalized()
+        return self._base_env._normalized_to_radians(normalized).astype(np.float32)
+
+    def _send_leader_target_normalized(self, target_norm: np.ndarray):
+        values = {name: float(target_norm[i]) for i, name in enumerate(self._motor_names)}
+        self._leader.bus.sync_write("Goal_Position", values)
+
+    def _prompt_and_move_leader_to_normalized(self, target_norm: np.ndarray, prompt: str):
+        choice = _wait_single_key_m_n(prompt)
+        if choice != "m":
+            print("Skip moving leader.")
+            return
+
+        current_norm = self._read_leader_qpos_normalized()
+        steps = max(getattr(self._base_env, "_reset_steps", 50), 2)
+        path = np.linspace(current_norm, target_norm, steps)
+
+        self._leader.bus.enable_torque()
+        try:
+            for p in path:
+                self._send_leader_target_normalized(p)
+                time.sleep(1.0 / max(self._base_env.hz, 1))
+            time.sleep(0.3)
+        finally:
+            self._leader.bus.disable_torque()
+
+    def _prompt_and_move_leader_to_qpos(self, target_qpos_rad: np.ndarray, prompt: str):
+        target_norm = self._base_env._radians_to_normalized(target_qpos_rad)
+        self._prompt_and_move_leader_to_normalized(target_norm, prompt)
+
+    # ---- ActionWrapper interface ----
+
+    def action(self, action: np.ndarray):
+        leader_action = self._read_leader_qpos()
+
+        if self.action_indices is not None:
+            filtered = np.zeros_like(leader_action)
+            filtered[self.action_indices] = leader_action[self.action_indices]
+            leader_action = filtered
+
+        if self.intervened:
+            return leader_action, True
+
+        # Policy action is still in [-1, 1] delta space → convert to absolute target.
+        if self._base_env._target_qpos is None:
+            self._base_env._target_qpos = (
+                self._base_env._read_joint_positions().astype(np.float32)
+            )
+        if np.allclose(action, 0.0):
+            action = self._base_env._target_qpos.astype(np.float32)
+        action = np.clip(action, self._qpos_min, self._qpos_max)
+
+        return action, False
+
+    def step(self, action):
+        if self._pending_move_leader_to_follower:
+            self._pending_move_leader_to_follower = False
+            follower_qpos = self._base_env._read_joint_positions().astype(np.float32)
+            self._prompt_and_move_leader_to_qpos(
+                follower_qpos,
+                "Move leader to follower? [m] move [n] skip: ",
+            )
+
+        new_action, replaced = self.action(action)
+        obs, rew, done, truncated, info = self.env.step(new_action)
+        if replaced:
+            info["intervene_action"] = new_action
+        info["recording"] = self.recording
+        if self.request_episode_done:
+            done = True
+            self.request_episode_done = False
+        return obs, rew, done, truncated, info
+
+    def reset(self, **kwargs):
+        obs, info = self.env.reset(**kwargs)
+        self.recording = False
+        # Move leader to the same reset pose as follower.
+        self._prompt_and_move_leader_to_normalized(
+            self._base_env._home_qpos_norm,
+            "Move leader to reset pose? [m] move [n] skip: ",
+        )
+        print("Environment reset. Press Enter to start recording...")
+        return obs, info
+
+    def close(self):
+        if hasattr(self, "listener"):
+            self.listener.stop()
+        if hasattr(self, "_leader") and self._leader.is_connected:
+            self._leader.disconnect()
+        return super().close()
 
 
 # ======================================================================

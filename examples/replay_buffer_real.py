@@ -103,15 +103,19 @@ def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video
     print_yellow(f"{'='*60}\n")
     
     # Reset environment
-    obs, _ = env.reset()
+    _, _ = env.reset()
     
-    # Video saving setup (save from camera images)
+    # Video saving setup (save from recorded images in transitions)
     video_writers = {}
-    if save_video:
+    if save_video and len(episode) > 0 and "observations" in episode[0]:
         os.makedirs(video_path, exist_ok=True)
-        # Create a video writer for each camera
-        if "images" in obs:
-            for cam_key, img in obs["images"].items():
+        # Create a video writer for each camera using first transition's image dimensions
+        for cam_key in ["front", "wrist"]:
+            if cam_key in episode[0]["observations"]:
+                img = episode[0]["observations"][cam_key]
+                # 去掉可能的额外维度 (1, H, W, 3) -> (H, W, 3)
+                if img.ndim == 4 and img.shape[0] == 1:
+                    img = img[0]
                 video_file = os.path.join(video_path, f"episode_{episode_idx:04d}_{cam_key}.mp4")
                 h, w = img.shape[:2]
                 fourcc = cv2.VideoWriter_fourcc(*'mp4v')
@@ -129,28 +133,38 @@ def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video
         done = transition['dones']
         
         # Execute action on real robot
-        obs, _, _, _, info = env.step(action)
+        _, _, _, _, info = env.step(action)
         
-        # Display camera images
-        if display_cameras and "images" in obs:
+        # Display recorded camera images from transition (not current obs)
+        if display_cameras and "observations" in transition:
             # Concatenate images horizontally for display
             imgs_to_show = []
-            for cam_key, img in obs["images"].items():
-                # Resize for display
-                img_display = cv2.resize(img, (256, 256))
-                # Convert RGB to BGR for OpenCV
-                img_bgr = cv2.cvtColor(img_display, cv2.COLOR_RGB2BGR)
-                imgs_to_show.append(img_bgr)
+            # 图像键直接在 observations 下
+            for cam_key in ["front", "wrist"]:
+                if cam_key in transition["observations"]:
+                    img = transition["observations"][cam_key]
+                    # 去掉可能的额外维度 (1, H, W, 3) -> (H, W, 3)
+                    if img.ndim == 4 and img.shape[0] == 1:
+                        img = img[0]
+                    # Resize for display
+                    img_display = cv2.resize(img, (256, 256))
+                    # Convert RGB to BGR for OpenCV
+                    img_bgr = cv2.cvtColor(img_display, cv2.COLOR_RGB2BGR)
+                    imgs_to_show.append(img_bgr)
             
             if imgs_to_show:
                 combined = np.concatenate(imgs_to_show, axis=1)
-                cv2.imshow("SO-101 Camera Feed", combined)
+                cv2.imshow("SO-101 Recorded Images", combined)
                 cv2.waitKey(1)
         
-        # Save video frames
-        if save_video and "images" in obs:
-            for cam_key, img in obs["images"].items():
-                if cam_key in video_writers:
+        # Save video frames from recorded images
+        if save_video and "observations" in transition:
+            for cam_key in ["front", "wrist"]:
+                if cam_key in transition["observations"] and cam_key in video_writers:
+                    img = transition["observations"][cam_key]
+                    # 去掉可能的额外维度 (1, H, W, 3) -> (H, W, 3)
+                    if img.ndim == 4 and img.shape[0] == 1:
+                        img = img[0]
                     # Convert RGB to BGR for video
                     img_bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
                     video_writers[cam_key].write(img_bgr)
@@ -160,6 +174,7 @@ def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video
         if show_rewards:
             print(f"Step {step_idx + 1}/{len(episode)}: "
                   f"Reward: {reward:.3f}, "
+                  f"Action: {action}, "
                   f"Total Reward: {total_reward:.3f}, "
                   f"Done: {done}")
         
@@ -213,6 +228,7 @@ def main(_):
         fake_env=False,  # Use REAL robot
         save_video=False,  # We handle video saving from camera images
         classifier=False,  # Classifier not needed for replay
+        replay_mode=True,  # Skip leader intervention wrapper during replay
     )
     
     print_green("Real robot environment initialized successfully!")

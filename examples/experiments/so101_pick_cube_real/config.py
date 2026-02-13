@@ -17,8 +17,9 @@ import os
 from pathlib import Path
 import numpy as np
 
-from so101_env.envs.so101_env import DefaultSo101Config, So101Env
+from so101_env.envs.so101_env import DefaultSo101Config, So101LeaderEnv
 from so101_env.envs.wrappers import KeyBoardIntervention, HumanClassifierWrapper
+from so101_env.envs.wrappers import SO101LeaderIntervention, HumanClassifierWrapper
 from serl_launcher.wrappers.serl_obs_wrappers import SERLObsWrapper
 from serl_launcher.wrappers.chunking import ChunkingWrapper
 
@@ -37,6 +38,11 @@ class EnvConfig(DefaultSo101Config):
     # Use existing calibration: calibration_fpath = CALIBRATION_DIR / f"{ROBOT_ID}.json"
     CALIBRATION_DIR = str(Path.home() / ".cache/huggingface/lerobot/calibration/robots/hil_follower")
     ROBOT_ID = "my_follower_arm"    # loads my_follower_arm.json from CALIBRATION_DIR
+
+    # ---- Leader (teleop) ----
+    LEADER_PORT = "/dev/ttyACM1"
+    LEADER_ID = "my_leader_arm"
+    LEADER_CALIBRATION_DIR = str(Path.home() / ".cache/huggingface/lerobot/calibration/robots/hil_leader")
 
     # ---- Cameras ----
     # Two OpenCV cameras.  Use `v4l2-ctl --list-devices` to find device IDs.
@@ -84,16 +90,26 @@ class TrainConfig(DefaultTrainingConfig):
     encoder_type = "resnet-pretrained"
     setup_mode = "single-arm-fixed-gripper"
 
-    def get_environment(self, fake_env=False, save_video=False, classifier=False):
-        env = So101Env(
+    def get_environment(self, fake_env=False, save_video=False, classifier=False, replay_mode=False):
+        env_config = EnvConfig()
+        if replay_mode:
+            # replay 时关闭环境自带的实时显示，避免覆盖录制画面
+            env_config.DISPLAY_IMAGE = False
+        env = So101LeaderEnv(
             hz=15,
             fake_env=fake_env,
             save_video=save_video,
-            config=EnvConfig(),
+            config=env_config,
         )
 
+        # replay 模式下跳过 leader intervention wrapper（避免 "按回车开始录制" 等提示）
         if not fake_env:
-            env = KeyBoardIntervention(env)
+            env = SO101LeaderIntervention(
+                env,
+                leader_port=EnvConfig.LEADER_PORT,
+                leader_id=EnvConfig.LEADER_ID,
+                leader_calibration_dir=EnvConfig.LEADER_CALIBRATION_DIR,
+            )
 
         env = SERLObsWrapper(env, proprio_keys=self.proprio_keys)
         env = ChunkingWrapper(env, obs_horizon=1, act_exec_horizon=None)
