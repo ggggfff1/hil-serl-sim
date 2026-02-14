@@ -21,6 +21,7 @@ import queue
 import threading
 import atexit
 import signal
+import logging
 import numpy as np
 import gymnasium as gym
 import cv2
@@ -31,6 +32,8 @@ from typing import Dict
 
 from so101_env.camera.opencv_capture import OpenCVCapture
 from so101_env.camera.video_capture import VideoCapture
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -115,7 +118,7 @@ class DefaultSo101Config:
     #   joints 0-4: [-100, 100],  gripper (joint 5): [0, 100]
     #   [0, 0, 0, 0, 0, 50] = all arm joints mid-range, gripper half-open
     HOME_QPOS_NORMALIZED: np.ndarray = np.asarray([0.0, -90.0, 90.0, 0.0, 0.0, 50.0])
-    ACTION_SCALE: np.ndarray = np.asarray([0.05, 0.05, 0.05, 0.08, 0.08, 0.2])
+    ACTION_SCALE: np.ndarray = np.asarray([0.1, 0.1, 0.1, 0.1, 0.1, 0.1])
 
     # Joint limits in **radians** (from ILStudio defaults for SO-101)
     JOINT_LIMITS_LOW: np.ndarray = np.asarray([-2.1, -3.1, 0.0, -1.375, -1.57, -0.15])
@@ -130,6 +133,7 @@ class DefaultSo101Config:
     DISPLAY_IMAGE: bool = True
     RESET_STEPS: int = 50          # interpolation steps for smooth reset
     MAX_RELATIVE_TARGET: float | None = None  # lerobot safety limit (None = disabled)
+    MAX_ABS_TARGET_DELTA: np.ndarray | None = None  # per-step clamp for absolute targets
 
 
 # ---------------------------------------------------------------------------
@@ -179,6 +183,11 @@ class So101Env(gym.Env):
         self._qpos_max = np.asarray(config.JOINT_LIMITS_HIGH, dtype=np.float32)
         self._joint_signs = np.asarray(config.JOINT_SIGNS, dtype=np.float64)
         self._reset_steps = config.RESET_STEPS
+        self._max_abs_target_delta = (
+            None
+            if config.MAX_ABS_TARGET_DELTA is None
+            else np.asarray(config.MAX_ABS_TARGET_DELTA, dtype=np.float32)
+        )
 
         # State tracking
         self._prev_qpos = None
@@ -421,12 +430,15 @@ class So101Env(gym.Env):
 
         for key, cap in self.cap.items():
             try:
+                read_start = time.perf_counter()
                 rgb = cap.read()
                 cropped = (
                     self.config.IMAGE_CROP[key](rgb)
                     if key in self.config.IMAGE_CROP
                     else rgb
                 )
+                # elapsed_ms = (time.perf_counter() - read_start) * 1000.0
+                # logger.info("Camera '%s' read+crop took %.2f ms", key, elapsed_ms)
                 resized = cv2.resize(cropped, (128, 128))
                 images[key] = resized                       # RGB
                 display_images[key] = cv2.cvtColor(resized, cv2.COLOR_RGB2BGR)
@@ -637,17 +649,32 @@ class So101LeaderEnv(So101Env):
         start_time = time.time()
         action = np.clip(action, self._qpos_min, self._qpos_max)
 
-        # Hold the commanded target directly.
-        self._target_qpos = action.astype(np.float32)
+        # Initialize hold target from measured state on first step.
+        if self._target_qpos is None:
+            self._target_qpos = self._read_joint_positions().astype(np.float32)
+
+        # Clamp per-step target changes to avoid large jumps.
+        max_delta = (
+            self._action_scale*0.5
+            if self._max_abs_target_delta is None
+            else self._max_abs_target_delta
+        )
+        delta = np.clip(action - self._target_qpos, -max_delta, max_delta)
+        self._target_qpos = np.clip(
+            self._target_qpos + delta, self._qpos_min, self._qpos_max
+        ).astype(np.float32)
         self._send_joint_command(self._target_qpos)
 
         self.curr_path_length += 1
 
-        dt = time.time() - start_time
-        time.sleep(max(0, (1.0 / self.hz) - dt))
-
         obs = self._get_obs()
         reward = 0
         done = self.curr_path_length >= self.max_episode_length or self.terminate
+
+        dt = time.time() - start_time
+        time.sleep(max(0, (1.0 / self.hz) - dt))
+        # logger.info(f"obs_fps: {1/dt}")
+        # dt = time.time() - start_time
+        # logger.info(f"real_fps: {1/dt}")
 
         return obs, reward, done, False, {"succeed": False}

@@ -19,7 +19,12 @@ from flax.training import checkpoints
 import os
 import copy
 import pickle as pkl
-from gymnasium.wrappers.record_episode_statistics import RecordEpisodeStatistics
+try:
+    # Gymnasium >= 0.29
+    from gymnasium.wrappers.record_episode_statistics import RecordEpisodeStatistics
+except ModuleNotFoundError:
+    # Gymnasium <= 0.28
+    from gymnasium.wrappers import RecordEpisodeStatistics
 from natsort import natsorted
 
 from serl_launcher.agents.continuous.sac import SACAgent

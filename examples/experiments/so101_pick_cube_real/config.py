@@ -90,13 +90,20 @@ class TrainConfig(DefaultTrainingConfig):
     encoder_type = "resnet-pretrained"
     setup_mode = "single-arm-fixed-gripper"
 
-    def get_environment(self, fake_env=False, save_video=False, classifier=False, replay_mode=False):
+    def get_environment(
+        self,
+        fake_env=False,
+        save_video=False,
+        classifier=False,
+        replay_mode=False,
+        render_mode=None,
+    ):
         env_config = EnvConfig()
         if replay_mode:
             # replay 时关闭环境自带的实时显示，避免覆盖录制画面
             env_config.DISPLAY_IMAGE = False
         env = So101LeaderEnv(
-            hz=15,
+            hz=25,
             fake_env=fake_env,
             save_video=save_video,
             config=env_config,

@@ -124,7 +124,7 @@ def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video
                 print_green(f"Saving {cam_key} video to: {video_file}")
     
     total_reward = 0.0
-    step_delay = 1.0 / 15.0 / replay_speed  # 15Hz control frequency
+    #step_delay = 1.0 / 15.0 / replay_speed  # 15Hz control frequency
     
     for step_idx, transition in enumerate(episode):
         # Get saved action
@@ -179,7 +179,7 @@ def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video
                   f"Done: {done}")
         
         # Control playback speed
-        time.sleep(step_delay)
+        #time.sleep(step_delay)
         
         # If episode ends
         if done:

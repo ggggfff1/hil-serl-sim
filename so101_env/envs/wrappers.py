@@ -35,6 +35,83 @@ def _wait_single_key_m_n(prompt: str) -> str:
     return result[0]
 
 
+def _wait_single_key_0_1(prompt: str) -> str:
+    """Wait for a single key press (0 or 1) without requiring Enter."""
+    from pynput import keyboard
+
+    result = [None]
+
+    def on_press(key):
+        if result[0] is not None:
+            return
+        try:
+            k = key.char
+            if k in ("0", "1"):
+                result[0] = k
+        except AttributeError:
+            pass
+
+    listener = keyboard.Listener(on_press=on_press)
+    listener.start()
+    print(prompt, end="", flush=True)
+    while result[0] is None:
+        time.sleep(0.03)
+    listener.stop()
+    print(result[0])
+    return result[0]
+
+
+def _wait_single_key_b(prompt: str) -> str:
+    """Wait for a single key press (b) without requiring Enter."""
+    from pynput import keyboard
+
+    result = [None]
+
+    def on_press(key):
+        if result[0] is not None:
+            return
+        try:
+            k = key.char.lower()
+            if k == "b":
+                result[0] = k
+        except AttributeError:
+            pass
+
+    listener = keyboard.Listener(on_press=on_press)
+    listener.start()
+    print(prompt, end="", flush=True)
+    while result[0] is None:
+        time.sleep(0.03)
+    listener.stop()
+    print(result[0])
+    return result[0]
+
+
+def _wait_single_key_space(prompt: str) -> str:
+    """Wait for a single key press (space) without requiring Enter."""
+    from pynput import keyboard
+
+    result = [None]
+
+    def on_press(key):
+        if result[0] is not None:
+            return
+        try:
+            if key == keyboard.Key.space:
+                result[0] = " "
+        except AttributeError:
+            pass
+
+    listener = keyboard.Listener(on_press=on_press)
+    listener.start()
+    print(prompt, end="", flush=True)
+    while result[0] is None:
+        time.sleep(0.03)
+    listener.stop()
+    print("space")
+    return result[0]
+
+
 # ======================================================================
 #  Keyboard intervention (pynput – works without a GLFW/MuJoCo window)
 # ======================================================================
@@ -56,7 +133,7 @@ class KeyBoardIntervention(gym.ActionWrapper):
     ======  ===========  ====================
 
     ;       Toggle intervention mode (human vs. policy)
-    Enter   Start recording (1st) / End episode (2nd, triggers done + human judge)
+    Enter   End episode (triggers done + human judge)
     """
 
     def __init__(self, env, action_indices=None):
@@ -64,8 +141,7 @@ class KeyBoardIntervention(gym.ActionWrapper):
 
         self.action_indices = action_indices
         self.intervened = False
-        self.recording = False
-        self.request_episode_done = False  # 2nd Enter: 请求结束 episode
+        self.request_episode_done = False  # Enter: 请求结束 episode
         self.action_length = 1.0
         self.current_action = np.zeros(6, dtype=np.float64)
 
@@ -96,27 +172,8 @@ class KeyBoardIntervention(gym.ActionWrapper):
         if k is None:
             # Handle special keys
             if key == self._kb.Key.enter:
-                was_recording = self.recording
-                self.recording = not self.recording
-                if self.recording:
-                    # 1st Enter: 开始采集
-                    print(f"\n[Recording START]")
-                    base = self.env
-                    while hasattr(base, "env"):
-                        base = base.env
-                    if hasattr(base, "curr_path_length"):
-                        base.curr_path_length = 0
-                        print("curr_path_length reset to 0")
-                    elif hasattr(base, "env_step"):
-                        base.env_step = 0
-                        print("env_step reset to 0")
-                else:
-                    # 2nd Enter: 结束 episode，下次 step 返回 done=True
-                    if was_recording:
-                        self.request_episode_done = True
-                        print("\n[Recording STOP] → 本轨迹结束，请评价 Success? (1/0)")
-                    else:
-                        print("\n[Recording STOP]")
+                self.request_episode_done = True
+                print("\n[Episode END] → 本轨迹结束，请评价 Success? (1/0)")
             return
 
         if k in self._pos_keys:
@@ -174,8 +231,7 @@ class KeyBoardIntervention(gym.ActionWrapper):
         obs, rew, done, truncated, info = self.env.step(new_action)
         if replaced:
             info["intervene_action"] = new_action
-        info["recording"] = self.recording
-        # 2nd Enter 请求结束：强制 done=True，触发 HumanClassifierWrapper
+        # Enter 请求结束：强制 done=True，触发 HumanClassifierWrapper
         if self.request_episode_done:
             done = True
             self.request_episode_done = False
@@ -183,8 +239,16 @@ class KeyBoardIntervention(gym.ActionWrapper):
 
     def reset(self, **kwargs):
         obs, info = self.env.reset(**kwargs)
-        self.recording = False
-        print("Environment reset. Press Enter to start recording...")
+        base = self.env
+        while hasattr(base, "env"):
+            base = base.env
+        if hasattr(base, "curr_path_length"):
+            base.curr_path_length = 0
+            print("curr_path_length reset to 0")
+        elif hasattr(base, "env_step"):
+            base.env_step = 0
+            print("env_step reset to 0")
+        _wait_single_key_space("Environment reset. Press SPACE to start trajectory... ")
         return obs, info
 
 
@@ -199,7 +263,7 @@ class SO101LeaderIntervention(gym.ActionWrapper):
     them to radians and pass absolute joint targets to the env step().
 
     Recording / episode control:
-      Enter  Start recording (1st) / End episode (2nd)
+      Enter  End episode
       ;      Toggle intervention mode (leader vs. policy)
       m/n    Single key, no Enter: move leader to target (m) or skip (n)
     """
@@ -216,7 +280,6 @@ class SO101LeaderIntervention(gym.ActionWrapper):
 
         self.action_indices = action_indices
         self.intervened = False
-        self.recording = False
         self.request_episode_done = False
 
         # Resolve base env for conversions
@@ -262,25 +325,8 @@ class SO101LeaderIntervention(gym.ActionWrapper):
 
     def _on_press(self, key):
         if key == self._kb.Key.enter:
-            was_recording = self.recording
-            self.recording = not self.recording
-            if self.recording:
-                print("\n[Recording START]")
-                base = self.env
-                while hasattr(base, "env"):
-                    base = base.env
-                if hasattr(base, "curr_path_length"):
-                    base.curr_path_length = 0
-                    print("curr_path_length reset to 0")
-                elif hasattr(base, "env_step"):
-                    base.env_step = 0
-                    print("env_step reset to 0")
-            else:
-                if was_recording:
-                    self.request_episode_done = True
-                    print("\n[Recording STOP] → 本轨迹结束，请评价 Success? (1/0)")
-                else:
-                    print("\n[Recording STOP]")
+            self.request_episode_done = True
+            print("\n[Episode END] → 本轨迹结束，请评价 Success? (1/0)")
             return
 
         try:
@@ -332,6 +378,7 @@ class SO101LeaderIntervention(gym.ActionWrapper):
                 time.sleep(1.0 / max(self._base_env.hz, 1))
             time.sleep(0.3)
         finally:
+            _wait_single_key_b("Press 'b' to disable leader torque: ")
             self._leader.bus.disable_torque()
 
     def _prompt_and_move_leader_to_qpos(self, target_qpos_rad: np.ndarray, prompt: str):
@@ -375,7 +422,6 @@ class SO101LeaderIntervention(gym.ActionWrapper):
         obs, rew, done, truncated, info = self.env.step(new_action)
         if replaced:
             info["intervene_action"] = new_action
-        info["recording"] = self.recording
         if self.request_episode_done:
             done = True
             self.request_episode_done = False
@@ -383,13 +429,21 @@ class SO101LeaderIntervention(gym.ActionWrapper):
 
     def reset(self, **kwargs):
         obs, info = self.env.reset(**kwargs)
-        self.recording = False
         # Move leader to the same reset pose as follower.
         self._prompt_and_move_leader_to_normalized(
             self._base_env._home_qpos_norm,
             "Move leader to reset pose? [m] move [n] skip: ",
         )
-        print("Environment reset. Press Enter to start recording...")
+        base = self.env
+        while hasattr(base, "env"):
+            base = base.env
+        if hasattr(base, "curr_path_length"):
+            base.curr_path_length = 0
+            print("curr_path_length reset to 0")
+        elif hasattr(base, "env_step"):
+            base.env_step = 0
+            print("env_step reset to 0")
+        _wait_single_key_space("Environment reset. Press SPACE to start trajectory... ")
         return obs, info
 
     def close(self):
@@ -411,13 +465,7 @@ class HumanClassifierWrapper(gym.Wrapper):
     def step(self, action):
         obs, rew, done, truncated, info = self.env.step(action)
         if done:
-            while True:
-                try:
-                    rew = int(input("Success? (1/0): "))
-                    assert rew in (0, 1)
-                    break
-                except Exception:
-                    continue
+            rew = int(_wait_single_key_0_1("Success? (1/0): "))
         info["succeed"] = bool(rew)
         return obs, rew, done, truncated, info
 
