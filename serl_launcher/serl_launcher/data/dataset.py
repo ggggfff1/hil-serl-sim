@@ -62,6 +62,11 @@ class Dataset(object):
         self._seed = None
         if seed is not None:
             self.seed(seed)
+        
+        # Lazy episode boundaries for chunk sampling
+        self._episode_starts = None
+        self._episode_ends = None
+        self._boundaries_computed = False
 
     @property
     def np_random(self) -> np.random.RandomState:
@@ -193,3 +198,143 @@ class Dataset(object):
             episode_returns
         )
         self.dataset_dict["rewards"] *= scaling
+
+    # =========================================================================
+    #  Action Chunk Sampling Methods
+    # =========================================================================
+
+    def _precompute_episode_boundaries(self, data_len: Optional[int] = None):
+        """Precompute episode start/end indices for efficient chunk sampling.
+        
+        Args:
+            data_len: Optional override for dataset length (for replay buffers).
+        """
+        if self._boundaries_computed:
+            return
+        
+        actual_len = data_len if data_len is not None else self.dataset_len
+        
+        if "dones" not in self.dataset_dict or actual_len == 0:
+            self._episode_starts = np.array([0])
+            self._episode_ends = np.array([actual_len])
+            self._boundaries_computed = True
+            return
+        
+        dones = self.dataset_dict["dones"][:actual_len]
+        done_indices = np.nonzero(dones)[0]
+        
+        if len(done_indices) == 0:
+            self._episode_starts = np.array([0])
+            self._episode_ends = np.array([actual_len])
+        else:
+            self._episode_starts = np.concatenate([[0], done_indices[:-1] + 1])
+            self._episode_ends = done_indices + 1
+            # Handle case where last transition is not done
+            if done_indices[-1] < actual_len - 1:
+                self._episode_starts = np.append(self._episode_starts, done_indices[-1] + 1)
+                self._episode_ends = np.append(self._episode_ends, actual_len)
+        
+        self._boundaries_computed = True
+
+    def _get_episode_idx(self, sample_idx: np.ndarray) -> np.ndarray:
+        """Get episode index for each sample index."""
+        return np.searchsorted(self._episode_starts, sample_idx, side='right') - 1
+
+    def sample_action_chunks(
+        self,
+        batch_size: int,
+        chunk_size: int,
+        keys: Optional[Iterable[str]] = None,
+        data_len: Optional[int] = None,
+    ) -> frozen_dict.FrozenDict:
+        """Sample batches with action chunks for BC training.
+        
+        For each sampled transition at index t, returns:
+        - observations: obs[t]
+        - actions: shape (chunk_size, action_dim), actions[t:t+chunk_size]
+        - chunk_valid: shape (chunk_size,), 1.0 if action is valid, 0.0 if padding
+        - chunk_masks: shape (chunk_size,), 1.0 if not terminal, for RL compatibility
+        
+        Actions past episode boundaries are padded with the last valid action,
+        and marked as invalid in the valid mask.
+        
+        Args:
+            batch_size: Number of transitions to sample.
+            chunk_size: Number of actions in each chunk.
+            keys: Optional subset of keys to include (default: all keys).
+            data_len: Optional override for dataset length (for replay buffers).
+            
+        Returns:
+            FrozenDict with observations, action_chunks, chunk_valid, chunk_masks, etc.
+        """
+        # Compute episode boundaries lazily
+        self._precompute_episode_boundaries(data_len)
+        
+        actual_len = data_len if data_len is not None else len(self)
+        
+        # Sample random starting indices
+        if hasattr(self.np_random, "integers"):
+            indx = self.np_random.integers(actual_len, size=batch_size)
+        else:
+            indx = self.np_random.randint(actual_len, size=batch_size)
+        
+        # Get episode boundaries for each sample
+        ep_idx = self._get_episode_idx(indx)
+        ep_ends = self._episode_ends[ep_idx]  # Exclusive end index
+        
+        # Compute chunk indices: (batch_size, chunk_size)
+        offsets = np.arange(chunk_size)[np.newaxis, :]  # (1, chunk_size)
+        chunk_indices = indx[:, np.newaxis] + offsets  # (batch_size, chunk_size)
+        
+        # Clamp to episode boundaries (and actual data length)
+        ep_ends_expanded = ep_ends[:, np.newaxis]  # (batch_size, 1)
+        max_idx = np.minimum(ep_ends_expanded - 1, actual_len - 1)
+        valid_indices = chunk_indices < ep_ends_expanded
+        clamped_indices = np.minimum(chunk_indices, max_idx)
+        
+        # Build valid mask: 1.0 if within episode, 0.0 if padding
+        valid = valid_indices.astype(np.float32)  # (batch_size, chunk_size)
+        
+        # Sample actions for the chunk
+        actions = self.dataset_dict["actions"]
+        action_dim = actions.shape[-1]
+        action_chunks = actions[clamped_indices.flatten()].reshape(
+            batch_size, chunk_size, action_dim
+        )
+        
+        # Build masks for RL: check if any transition in chunk is terminal
+        if "masks" in self.dataset_dict:
+            masks_data = self.dataset_dict["masks"]
+            chunk_masks = masks_data[clamped_indices.flatten()].reshape(
+                batch_size, chunk_size
+            )
+            # Mask is 0 if done, so cumulative min gives 0 after first done
+            masks = np.minimum.accumulate(chunk_masks, axis=1)
+        else:
+            masks = np.ones((batch_size, chunk_size), dtype=np.float32)
+        
+        # Combine valid with masks for training: invalid positions should be masked
+        masks = masks * valid
+        
+        # Sample base observations (single observation per chunk)
+        batch = {}
+        if keys is None:
+            keys = self.dataset_dict.keys()
+        
+        for k in keys:
+            if k == "actions":
+                continue  # Handled separately as chunks
+            if isinstance(self.dataset_dict[k], dict):
+                batch[k] = _sample(self.dataset_dict[k], indx)
+            else:
+                batch[k] = self.dataset_dict[k][indx]
+        
+        # Add chunk-specific fields
+        batch["action_chunks"] = action_chunks
+        batch["chunk_valid"] = valid
+        batch["chunk_masks"] = masks
+        
+        # Also include single action for compatibility
+        batch["actions"] = actions[indx]
+        
+        return frozen_dict.freeze(batch)

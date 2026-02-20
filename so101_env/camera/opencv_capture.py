@@ -37,6 +37,8 @@ class OpenCVCapture:
         self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, dim[0])
         self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, dim[1])
         self._cap.set(cv2.CAP_PROP_FPS, fps)
+        # Minimize buffer to reduce stale frames (V4L2 backend supports this)
+        self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
         # Verify with a test read
         ret, frame = self._cap.read()

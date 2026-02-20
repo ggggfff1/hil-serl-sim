@@ -7,7 +7,6 @@ from experiments.egg_flip.config import TrainConfig as EggFlipTrainConfig
 from experiments.pick_cube_sim.config import TrainConfig as PickCubeTrainConfig
 from experiments.so101_pick_cube_sim.config import TrainConfig as So101PickCubeTrainConfig
 from experiments.so101_pick_cube_real.config import TrainConfig as So101PickCubeRealTrainConfig
-
 CONFIG_MAPPING = {
                 "ram_insertion": RAMInsertionTrainConfig,
                 "usb_pickup_insertion": USBPickupInsertionTrainConfig,

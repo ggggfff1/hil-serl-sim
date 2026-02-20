@@ -1,0 +1,15 @@
+collect_data:
+
+python ../../record_demos_real.py --exp_name=so101_pick_cube_real
+
+
+
+train:
+
+flow_matching(step fps 15)
+python ../../train_bc.py   --exp_name so101_pick_cube_real   --bc_checkpoint_path /home/zhang/robot/hil-serl-sim/examples/experiments/so101_pick_cube_real/fm_ckpt_cs16   --train_steps 50000   --chunk_size 16   --demo_path /home/zhang/robot/hil-serl-sim/examples/experiments/so101_pick_cube_real/0220_demo   --fm_inference_steps 10   --policy_type flow_matching   --fm_down_dims 128,256,512 --fm_use_pretrained_backbone
+
+
+eval:
+
+python ../../train_bc.py   --exp_name so101_pick_cube_real   --bc_checkpoint_path ./fm_ckpt_cs16   --train_steps 50000   --chunk_size 16   --demo_path /home/zhang/robot/hil-serl-sim/examples/experiments/so101_pick_cube_real/0220_demo   --fm_inference_steps 10   --policy_type flow_matching   --fm_down_dims 128,256,512 --fm_use_pretrained_backbone --eval_n_trajs=5

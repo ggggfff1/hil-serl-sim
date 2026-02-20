@@ -68,6 +68,41 @@ class MemoryEfficientReplayBufferDataStore(MemoryEfficientReplayBuffer, DataStor
                 *args, **kwargs
             )
 
+    # ensure thread safety for action chunk sampling
+    def sample_action_chunks(self, *args, **kwargs):
+        with self._lock:
+            return super(MemoryEfficientReplayBufferDataStore, self).sample_action_chunks(
+                *args, **kwargs
+            )
+
+    def get_chunk_iterator(self, batch_size: int, chunk_size: int, queue_size: int = 2, device=None):
+        """Thread-safe chunk iterator with prefetching.
+        
+        Args:
+            batch_size: Number of transitions per batch.
+            chunk_size: Number of actions in each chunk.
+            queue_size: Number of batches to prefetch.
+            device: JAX device to place data on.
+        """
+        import collections
+        import jax
+        
+        queue = collections.deque()
+
+        def enqueue(n):
+            for _ in range(n):
+                with self._lock:
+                    data = super(MemoryEfficientReplayBufferDataStore, self).sample_action_chunks(
+                        batch_size=batch_size,
+                        chunk_size=chunk_size,
+                    )
+                queue.append(jax.device_put(data, device=device))
+
+        enqueue(queue_size)
+        while queue:
+            yield queue.popleft()
+            enqueue(1)
+
     # NOTE: method for DataStoreBase
     def latest_data_id(self):
         return self._insert_index

@@ -16,6 +16,7 @@ from natsort import natsorted
 import cv2
 
 from experiments.mappings import CONFIG_MAPPING
+from data_pipeline import DataPipeline, ActionNormalizer
 
 FLAGS = flags.FLAGS
 
@@ -28,6 +29,11 @@ flags.DEFINE_string("video_path", "./replay_videos", "Path to save replay videos
 flags.DEFINE_float("replay_speed", 1.0, "Replay speed multiplier (1.0 = normal speed).")
 flags.DEFINE_boolean("show_rewards", True, "Display rewards during replay.")
 flags.DEFINE_boolean("display_cameras", True, "Display real-time camera feed.")
+flags.DEFINE_boolean(
+    "use_pipeline", True,
+    "Verify pipeline: normalize raw action → [-1,1] then denormalize back before execution. "
+    "Confirms the normalize/denormalize roundtrip is lossless.",
+)
 
 
 def print_green(x):
@@ -85,7 +91,7 @@ def split_into_episodes(transitions):
     return episodes
 
 
-def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video=False, video_path=None, episode_idx=0, display_cameras=True):
+def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video=False, video_path=None, episode_idx=0, display_cameras=True, pipeline=None):
     """Replay an episode on the real SO-101 robot
     
     Args:
@@ -131,9 +137,23 @@ def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video
         action = transition['actions']
         reward = transition['rewards']
         done = transition['dones']
-        
+
+        # Pipeline roundtrip: raw → normalize → denormalize → execute
+        if pipeline is not None:
+            action_norm = pipeline.normalize_action(action)
+            action_exec = pipeline.denormalize_action(action_norm)
+            if step_idx < 5:
+                diff = np.abs(action - action_exec)
+                print(f"  [pipeline diag step={step_idx}]"
+                      f"  raw={np.round(action, 4)}"
+                      f"  norm={np.round(action_norm, 4)}"
+                      f"  reconstructed={np.round(action_exec, 4)}"
+                      f"  |diff|={np.round(diff, 6)}")
+        else:
+            action_exec = action
+
         # Execute action on real robot
-        _, _, _, _, info = env.step(action)
+        _, _, _, _, info = env.step(action_exec)
         
         # Display recorded camera images from transition (not current obs)
         if display_cameras and "observations" in transition:
@@ -172,9 +192,10 @@ def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video
         # Display information
         total_reward += reward
         if show_rewards:
+            display_action = action_exec if pipeline is not None else action
             print(f"Step {step_idx + 1}/{len(episode)}: "
                   f"Reward: {reward:.3f}, "
-                  f"Action: {action}, "
+                  f"Action: {np.round(display_action, 4)}, "
                   f"Total Reward: {total_reward:.3f}, "
                   f"Done: {done}")
         
@@ -232,7 +253,24 @@ def main(_):
     )
     
     print_green("Real robot environment initialized successfully!")
-    
+
+    # Build data pipeline (same logic as train_bc.py / train_rlpd.py)
+    pipeline = None
+    if FLAGS.use_pipeline:
+        if hasattr(config, 'get_data_pipeline'):
+            pipeline = config.get_data_pipeline(env)
+        else:
+            pipeline = DataPipeline()
+            al, ah = env.action_space.low, env.action_space.high
+            if not (np.allclose(al, -1.0) and np.allclose(ah, 1.0)):
+                pipeline.add(ActionNormalizer(env.action_space))
+                print_green(
+                    f"Pipeline: ActionNormalizer [{al.min():.3f}..{ah.max():.3f}] ↔ [-1, 1]"
+                )
+            else:
+                print_yellow("Action space already in [-1, 1], pipeline is identity.")
+                pipeline = None
+
     # Load pkl data
     print_green("\nLoading pkl data...")
     transitions = load_pkl_data(pkl_file)
@@ -262,7 +300,8 @@ def main(_):
             save_video=FLAGS.save_video,
             video_path=FLAGS.video_path,
             episode_idx=episode_idx,
-            display_cameras=FLAGS.display_cameras
+            display_cameras=FLAGS.display_cameras,
+            pipeline=pipeline,
         )
         total_rewards.append(total_reward)
         

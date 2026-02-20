@@ -9,6 +9,8 @@ from agentlace.trainer import TrainerConfig
 from serl_launcher.common.typing import Batch, PRNGKey
 from serl_launcher.common.wandb import WandBLogger
 from serl_launcher.agents.continuous.bc import BCAgent
+from serl_launcher.agents.continuous.bc_chunk import BCChunkAgent
+from serl_launcher.agents.continuous.flow_matching import FlowMatchingAgent
 from serl_launcher.agents.continuous.sac import SACAgent
 from serl_launcher.agents.continuous.sac_hybrid_single import SACAgentHybridSingleArm
 from serl_launcher.agents.continuous.sac_hybrid_dual import SACAgentHybridDualArm
@@ -43,6 +45,140 @@ def make_bc_agent(
         use_proprio=True,
         encoder_type=encoder_type,
         image_keys=image_keys,
+        augmentation_function=make_batch_augmentation_func(image_keys),
+    )
+
+
+def make_bc_chunk_agent(
+    seed,
+    sample_obs,
+    sample_action,
+    chunk_size: int = 10,
+    image_keys=("image",),
+    encoder_type="resnet-pretrained",
+):
+    """Create a BC agent with action chunking.
+    
+    Args:
+        seed: Random seed.
+        sample_obs: Sample observation for initialization.
+        sample_action: Sample action for getting action_dim.
+        chunk_size: Number of actions in each output chunk.
+        image_keys: Keys for image observations.
+        encoder_type: Type of visual encoder.
+        
+    Returns:
+        BCChunkAgent instance.
+    """
+    return BCChunkAgent.create(
+        jax.random.PRNGKey(seed),
+        sample_obs,
+        sample_action,
+        chunk_size=chunk_size,
+        network_kwargs={
+            "activations": nn.tanh,
+            "use_layer_norm": True,
+            "hidden_dims": [512, 512, 512],
+            "dropout_rate": 0.25,
+        },
+        use_proprio=True,
+        encoder_type=encoder_type,
+        image_keys=image_keys,
+        augmentation_function=make_batch_augmentation_func(image_keys),
+    )
+
+
+def make_flow_matching_agent(
+    seed,
+    sample_obs,
+    sample_action,
+    horizon: int = 16,
+    image_keys=("image",),
+    encoder_type="resnet18-spatial-softmax",
+    # Velocity network selection
+    velocity_net_type="unet",   # "unet" or "mlp"
+    # UNet architecture (used when velocity_net_type="unet")
+    down_dims=(256, 512, 1024),
+    kernel_size=5,
+    n_groups=8,
+    time_embed_dim=256,
+    use_film_scale_modulation=False,
+    # MLP architecture (used when velocity_net_type="mlp")
+    mlp_hidden_dims=(256, 256, 256),
+    mlp_time_embed_dim=256,
+    # Training settings
+    do_mask_loss_for_padding=False,
+    clip_sample=True,
+    clip_sample_range=1.0,
+    use_ema=True,
+    ema_power=0.75,
+    backbone_lr_scale=0.1,
+    freeze_encoder=False,
+    # Inference settings
+    num_inference_steps=10,
+    # Optimizer
+    optimizer_lr=3e-4,
+    optimizer_betas=(0.95, 0.999),
+    optimizer_eps=1e-8,
+    optimizer_weight_decay=1e-4,
+):
+    """Create a Flow Matching agent for action chunk generation.
+    
+    Args:
+        seed: Random seed.
+        sample_obs: Sample observation for initialization.
+        sample_action: Sample action for getting action_dim.
+        horizon: Number of actions in each chunk (chunk_size).
+        image_keys: Keys for image observations.
+        encoder_type: Type of visual encoder.
+        down_dims: Feature dimensions for UNet downsampling stages.
+        kernel_size: Convolutional kernel size.
+        n_groups: Number of groups for GroupNorm.
+        time_embed_dim: Dimension of time embedding.
+        use_film_scale_modulation: Whether to use FiLM scale modulation.
+        do_mask_loss_for_padding: Whether to mask loss for padded actions.
+        clip_sample: Whether to clip output actions.
+        clip_sample_range: Clipping range for output actions.
+        use_ema: Whether to use EMA for stabilization.
+        ema_power: EMA power parameter.
+        backbone_lr_scale: Scale factor for vision backbone LR.
+        num_inference_steps: Number of Euler integration steps.
+        optimizer_lr: Learning rate for optimizer.
+        optimizer_betas: AdamW betas.
+        optimizer_eps: AdamW epsilon.
+        optimizer_weight_decay: AdamW weight decay.
+        
+    Returns:
+        FlowMatchingAgent instance.
+    """
+    return FlowMatchingAgent.create(
+        jax.random.PRNGKey(seed),
+        sample_obs,
+        sample_action,
+        horizon=horizon,
+        encoder_type=encoder_type,
+        image_keys=image_keys,
+        use_proprio=True,
+        velocity_net_type=velocity_net_type,
+        down_dims=down_dims,
+        kernel_size=kernel_size,
+        n_groups=n_groups,
+        time_embed_dim=time_embed_dim,
+        use_film_scale_modulation=use_film_scale_modulation,
+        mlp_hidden_dims=mlp_hidden_dims,
+        mlp_time_embed_dim=mlp_time_embed_dim,
+        do_mask_loss_for_padding=do_mask_loss_for_padding,
+        clip_sample=clip_sample,
+        clip_sample_range=clip_sample_range,
+        use_ema=use_ema,
+        ema_power=ema_power,
+        backbone_lr_scale=backbone_lr_scale,
+        freeze_encoder=freeze_encoder,
+        num_inference_steps=num_inference_steps,
+        optimizer_lr=optimizer_lr,
+        optimizer_betas=optimizer_betas,
+        optimizer_eps=optimizer_eps,
+        optimizer_weight_decay=optimizer_weight_decay,
         augmentation_function=make_batch_augmentation_func(image_keys),
     )
 

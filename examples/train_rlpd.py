@@ -46,6 +46,7 @@ from serl_launcher.utils.launcher import (
 from serl_launcher.data.data_store import MemoryEfficientReplayBufferDataStore
 
 from experiments.mappings import CONFIG_MAPPING
+from data_pipeline import DataPipeline, ActionNormalizer
 
 FLAGS = flags.FLAGS
 
@@ -77,10 +78,13 @@ def print_green(x):
 ##############################################################################
 
 
-def actor(agent, data_store, intvn_data_store, env, sampling_rng):
+def actor(agent, data_store, intvn_data_store, env, sampling_rng, pipeline=None):
     """
     This is the actor loop, which runs when "--actor" is set to True.
     """
+    if pipeline is None:
+        pipeline = DataPipeline()
+
     if FLAGS.eval_checkpoint_step:
         success_counter = 0
         time_list = []
@@ -103,7 +107,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                     argmax=False,
                     seed=key
                 )
-                actions = np.asarray(jax.device_get(actions))
+                actions = pipeline.denormalize_action(jax.device_get(actions))
 
                 next_obs, reward, done, truncated, info = env.step(actions)
                 obs = next_obs
@@ -176,11 +180,10 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                     seed=key,
                     argmax=False,
                 )
-                actions = np.asarray(jax.device_get(actions))
+                actions = pipeline.denormalize_action(jax.device_get(actions))
 
         # Step environment
         with timer.context("step_env"):
-
             next_obs, reward, done, truncated, info = env.step(actions)
             if "left" in info:
                 info.pop("left")
@@ -255,10 +258,12 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
 ##############################################################################
 
 
-def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
+def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None, pipeline=None):
     """
     The learner loop, which runs when "--learner" is set to True.
     """
+    if pipeline is None:
+        pipeline = DataPipeline()
     start_step = (
         int(os.path.basename(checkpoints.latest_checkpoint(os.path.abspath(FLAGS.checkpoint_path)))[11:])
         + 1
@@ -334,6 +339,7 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
                 batch = next(replay_iterator)
                 demo_batch = next(demo_iterator)
                 batch = concat_batches(batch, demo_batch, axis=0)
+                batch = pipeline.normalize_batch(batch)
 
             with timer.context("train_critics"):
                 agent, critics_info = agent.update(
@@ -345,6 +351,7 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
             batch = next(replay_iterator)
             demo_batch = next(demo_iterator)
             batch = concat_batches(batch, demo_batch, axis=0)
+            batch = pipeline.normalize_batch(batch)
             agent, update_info = agent.update(
                 batch,
                 networks_to_update=train_networks_to_update,
@@ -432,13 +439,31 @@ def main(_):
             )
     env = RecordEpisodeStatistics(env)
 
+    # ---- Build data pipeline ----
+    # If the config provides a factory, use it; otherwise auto-detect.
+    if hasattr(config, 'get_data_pipeline'):
+        pipeline = config.get_data_pipeline(env)
+    else:
+        pipeline = DataPipeline()
+        # Auto-add ActionNormalizer when action space is not already [-1, 1]
+        al, ah = env.action_space.low, env.action_space.high
+        if not (np.allclose(al, -1.0) and np.allclose(ah, 1.0)):
+            pipeline.add(ActionNormalizer(env.action_space))
+            print_green(
+                f"Auto-added ActionNormalizer: [{al.min():.2f}..{ah.max():.2f}] → [-1, 1]"
+            )
+
+    # Normalised spaces for the agent & replay buffers
+    norm_action_space = pipeline.get_action_space(env.action_space)
+    norm_obs_space = pipeline.get_obs_space(env.observation_space)
+
     rng, sampling_rng = jax.random.split(rng)
     
     if config.setup_mode == 'single-arm-fixed-gripper' or config.setup_mode == 'dual-arm-fixed-gripper':   
         agent: SACAgent = make_sac_pixel_agent(
             seed=FLAGS.seed,
-            sample_obs=env.observation_space.sample(),
-            sample_action=env.action_space.sample(),
+            sample_obs=norm_obs_space.sample(),
+            sample_action=norm_action_space.sample(),
             image_keys=config.image_keys,
             encoder_type=config.encoder_type,
             discount=config.discount,
@@ -447,8 +472,8 @@ def main(_):
     elif config.setup_mode == 'single-arm-learned-gripper':
         agent: SACAgentHybridSingleArm = make_sac_pixel_agent_hybrid_single_arm(
             seed=FLAGS.seed,
-            sample_obs=env.observation_space.sample(),
-            sample_action=env.action_space.sample(),
+            sample_obs=norm_obs_space.sample(),
+            sample_action=norm_action_space.sample(),
             image_keys=config.image_keys,
             encoder_type=config.encoder_type,
             discount=config.discount,
@@ -457,8 +482,8 @@ def main(_):
     elif config.setup_mode == 'dual-arm-learned-gripper':
         agent: SACAgentHybridDualArm = make_sac_pixel_agent_hybrid_dual_arm(
             seed=FLAGS.seed,
-            sample_obs=env.observation_space.sample(),
-            sample_action=env.action_space.sample(),
+            sample_obs=norm_obs_space.sample(),
+            sample_action=norm_action_space.sample(),
             image_keys=config.image_keys,
             encoder_type=config.encoder_type,
             discount=config.discount,
@@ -560,6 +585,7 @@ def main(_):
             replay_buffer,
             demo_buffer=demo_buffer,
             wandb_logger=wandb_logger,
+            pipeline=pipeline,
         )
 
     elif FLAGS.actor:
@@ -575,6 +601,7 @@ def main(_):
             intvn_data_store,
             env,
             sampling_rng,
+            pipeline=pipeline,
         )
 
     else:

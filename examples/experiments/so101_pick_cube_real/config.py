@@ -69,10 +69,10 @@ class EnvConfig(DefaultSo101Config):
     JOINT_SIGNS = np.ones(6)
 
     # ---- Environment ----
-    MAX_EPISODE_LENGTH = 1000
+    MAX_EPISODE_LENGTH = 500
     DISPLAY_IMAGE = True
     DISPLAY_SIZE = (480, 480)  # 每个相机的显示尺寸 (width, height)
-    RESET_STEPS = 50
+    RESET_STEPS = 40
 
 
 # ======================================================================
@@ -103,7 +103,8 @@ class TrainConfig(DefaultTrainingConfig):
             # replay 时关闭环境自带的实时显示，避免覆盖录制画面
             env_config.DISPLAY_IMAGE = False
         env = So101LeaderEnv(
-            hz=25,
+#            hz=10,
+            hz=15,
             fake_env=fake_env,
             save_video=save_video,
             config=env_config,

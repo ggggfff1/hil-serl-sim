@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 
+import sys
+sys.path.insert(0, '../../../')
+
 import time
 import jax
 import jax.numpy as jnp
@@ -16,6 +19,8 @@ from gymnasium.wrappers.record_episode_statistics import RecordEpisodeStatistics
 from pynput import keyboard
 
 from serl_launcher.agents.continuous.bc import BCAgent
+from serl_launcher.agents.continuous.bc_chunk import BCChunkAgent
+from serl_launcher.agents.continuous.flow_matching import FlowMatchingAgent
 from serl_launcher.utils.timer_utils import Timer
 
 from agentlace.trainer import TrainerServer, TrainerClient
@@ -23,12 +28,17 @@ from agentlace.data.data_store import QueuedDataStore
 
 from serl_launcher.utils.launcher import (
     make_bc_agent,
+    make_bc_chunk_agent,
+    make_flow_matching_agent,
     make_trainer_config,
     make_wandb_logger,
 )
+from serl_launcher.utils.train_utils import load_resnet10_params, load_resnet18_params
 from serl_launcher.data.data_store import MemoryEfficientReplayBufferDataStore
 
 from experiments.mappings import CONFIG_MAPPING
+from data_pipeline import DataPipeline, ActionNormalizer
+from chunk_manager import FIFOChunkManager, RecedingHorizonChunkManager
 
 FLAGS = flags.FLAGS
 
@@ -43,6 +53,62 @@ flags.DEFINE_string("checkpoint_path", None, "Path to save checkpoints.")
 flags.DEFINE_integer("eval_checkpoint_step", 0, "Step to evaluate the checkpoint.")
 flags.DEFINE_integer("eval_n_trajs", 0, "Number of trajectories to evaluate.")
 flags.DEFINE_integer("pretrain_steps", 20_000, "Number of pretraining steps.")
+
+# Policy type and action chunking flags
+flags.DEFINE_string(
+    "policy_type", "bc",
+    "Policy type: 'bc' (standard), 'bc_chunk' (MLP chunk), 'flow_matching' (FM chunk)."
+)
+flags.DEFINE_integer(
+    "chunk_size", 16,
+    "Action chunk size (horizon). Only used for bc_chunk and flow_matching."
+)
+flags.DEFINE_string(
+    "chunk_strategy", "fifo",
+    "Chunk execution strategy: 'fifo' (execute all), 'receding' (replan every step)."
+)
+flags.DEFINE_integer(
+    "replan_interval", 1,
+    "For receding horizon: replan every N steps."
+)
+
+# Flow Matching specific flags
+flags.DEFINE_integer(
+    "fm_inference_steps", 10,
+    "Number of Euler integration steps for Flow Matching inference."
+)
+flags.DEFINE_boolean(
+    "fm_mask_padding", False,
+    "Whether to mask loss for padded actions in Flow Matching training."
+)
+flags.DEFINE_boolean(
+    "fm_freeze_encoder", False,
+    "Stop gradient at encoder output (only train UNet). Much faster training."
+)
+flags.DEFINE_list(
+    "fm_down_dims", None,
+    "UNet channel widths, e.g. '128,256,512'. Default: 256,512,1024."
+)
+flags.DEFINE_boolean(
+    "fm_use_pretrained_backbone", False,
+    "Load ImageNet pretrained ResNet18 weights (run convert_resnet18_imagenet.py first)."
+)
+flags.DEFINE_string(
+    "fm_velocity_net_type", "unet",
+    "Velocity network type: 'unet' (lerobot-style, accurate but slow) or "
+    "'mlp' (QC-style, ~10x faster training, good for most tasks)."
+)
+flags.DEFINE_list(
+    "fm_mlp_hidden_dims", None,
+    "MLP hidden layer widths when fm_velocity_net_type=mlp, e.g. '512,512,512,512'."
+)
+
+# Pretrained checkpoint loading
+flags.DEFINE_string(
+    "pretrain_checkpoint_path", None,
+    "Path to a pretrained checkpoint (bc_chunk or flow_matching) to load before HG-DAgger. "
+    "If set, skips pretraining and loads this checkpoint directly."
+)
 
 flags.DEFINE_boolean(
     "debug", False, "Debug mode."
@@ -75,10 +141,30 @@ def on_press(key):
 ##############################################################################
 
 
-def actor(agent: BCAgent, data_store, env, sampling_rng):
+def actor(agent, data_store, env, sampling_rng, pipeline=None, chunk_manager=None, policy_type="bc"):
     """
     This is the actor loop, which runs when "--actor" is set to True.
+    Supports standard BC, action chunking, and flow matching policies.
+    
+    Args:
+        agent: BCAgent, BCChunkAgent, or FlowMatchingAgent.
+        data_store: Data store for sending transitions to learner.
+        env: Gym environment.
+        sampling_rng: JAX random key.
+        pipeline: Data pipeline for action denormalization.
+        chunk_manager: Optional ChunkManager for chunked policies.
+        policy_type: Policy type ('bc', 'bc_chunk', 'flow_matching').
     """
+    if pipeline is None:
+        pipeline = DataPipeline()
+    
+    use_chunking = policy_type in ("bc_chunk", "flow_matching")
+    
+    # Additional kwargs for sampling
+    sample_kwargs = {"argmax": False}
+    if policy_type == "flow_matching":
+        sample_kwargs["num_inference_steps"] = FLAGS.fm_inference_steps
+
     if FLAGS.eval_checkpoint_step:
         global should_reset
         listener = keyboard.Listener(on_press=on_press)
@@ -97,14 +183,28 @@ def actor(agent: BCAgent, data_store, env, sampling_rng):
             obs, _ = env.reset()
             done = False
             start_time = time.time()
+            
+            # Reset chunk manager at episode start
+            if chunk_manager is not None:
+                chunk_manager.reset()
+            
             while not done:
                 sampling_rng, key = jax.random.split(sampling_rng)
-                actions = agent.sample_actions(
-                    observations=jax.device_put(obs),
-                    argmax=False,
-                    seed=key,
-                )
-                actions = np.asarray(jax.device_get(actions))
+                
+                if chunk_manager is not None:
+                    # Get single action from chunk manager
+                    actions = chunk_manager.get_action(
+                        agent, jax.device_put(obs), key, **sample_kwargs
+                    )
+                else:
+                    actions = agent.sample_actions(
+                        observations=jax.device_put(obs),
+                        seed=key,
+                        **sample_kwargs,
+                    )
+                    actions = jax.device_get(actions)
+                
+                actions = pipeline.denormalize_action(actions)
 
                 next_obs, reward, done, truncated, info = env.step(actions)
                 obs = next_obs
@@ -152,6 +252,10 @@ def actor(agent: BCAgent, data_store, env, sampling_rng):
 
     obs, _ = env.reset()
     done = False
+    
+    # Reset chunk manager at start
+    if chunk_manager is not None:
+        chunk_manager.reset()
 
     # training loop
     timer = Timer()
@@ -166,12 +270,21 @@ def actor(agent: BCAgent, data_store, env, sampling_rng):
 
         with timer.context("sample_actions"):
             sampling_rng, key = jax.random.split(sampling_rng)
-            actions = agent.sample_actions(
-                observations=jax.device_put(obs),
-                seed=key,
-                argmax=False,
-            )
-            actions = np.asarray(jax.device_get(actions))
+            
+            if chunk_manager is not None:
+                # Get single action from chunk manager
+                actions = chunk_manager.get_action(
+                    agent, jax.device_put(obs), key, **sample_kwargs
+                )
+            else:
+                actions = agent.sample_actions(
+                    observations=jax.device_put(obs),
+                    seed=key,
+                    **sample_kwargs,
+                )
+                actions = jax.device_get(actions)
+            
+            actions = pipeline.denormalize_action(actions)
 
         # Step environment
         with timer.context("step_env"):
@@ -188,6 +301,10 @@ def actor(agent: BCAgent, data_store, env, sampling_rng):
                 intervention_steps += 1
                 if not already_intervened:
                     intervention_count += 1
+                    # Clear chunk manager queue when intervention starts
+                    # to ensure agent re-plans from current observation
+                    if chunk_manager is not None:
+                        chunk_manager.reset()
                 already_intervened = True
             else:
                 already_intervened = False
@@ -219,6 +336,9 @@ def actor(agent: BCAgent, data_store, env, sampling_rng):
                 already_intervened = False
                 client.update()
                 obs, _ = env.reset()
+                # Reset chunk manager at episode boundary
+                if chunk_manager is not None:
+                    chunk_manager.reset()
 
         if step > 0 and config.buffer_period > 0 and step % config.buffer_period == 0:
             # dump to pickle file
@@ -239,10 +359,27 @@ def actor(agent: BCAgent, data_store, env, sampling_rng):
 ##############################################################################
 
 
-def learner(rng, agent: BCAgent, demo_buffer, wandb_logger=None):
+def learner(rng, agent, demo_buffer, wandb_logger=None, pipeline=None, 
+             policy_type="bc", chunk_size=1):
     """
     The learner loop, which runs when "--learner" is set to True.
+    Supports standard BC, action chunking, and flow matching policies.
+    
+    Args:
+        rng: JAX random key.
+        agent: BCAgent, BCChunkAgent, or FlowMatchingAgent.
+        demo_buffer: Replay buffer with demo data.
+        wandb_logger: W&B logger.
+        pipeline: Data pipeline for normalization.
+        policy_type: Policy type ('bc', 'bc_chunk', 'flow_matching').
+        chunk_size: Action chunk size (used for bc_chunk and flow_matching).
     """
+    if pipeline is None:
+        pipeline = DataPipeline()
+    
+    use_chunking = policy_type in ("bc_chunk", "flow_matching")
+    log_key = "flow_matching" if policy_type == "flow_matching" else ("bc_chunk" if use_chunking else "bc")
+    
     def stats_callback(type: str, payload: dict) -> dict:
         """Callback for when server receives stats request."""
         assert type == "send-stats", f"Invalid request type: {type}"
@@ -259,24 +396,56 @@ def learner(rng, agent: BCAgent, demo_buffer, wandb_logger=None):
     server.publish_network(agent.state.params)
     print_green("sent initial network to actor")
 
-    demo_iterator = demo_buffer.get_iterator(
-        sample_args={
-            "batch_size": config.batch_size,
-            "pack_obs_and_next_obs": True,
-        },
-        device=sharding.replicate(),
-    )
+    # Create appropriate iterator based on policy type
+    if use_chunking:
+        demo_iterator = demo_buffer.get_chunk_iterator(
+            batch_size=config.batch_size,
+            chunk_size=chunk_size,
+            device=sharding.replicate(),
+        )
+    else:
+        demo_iterator = demo_buffer.get_iterator(
+            sample_args={
+                "batch_size": config.batch_size,
+                "pack_obs_and_next_obs": True,
+            },
+            device=sharding.replicate(),
+        )
 
     # Pretrain BC policy to get started
     update_step = 0
-    if FLAGS.pretrain_steps:
+    
+    # Check if we should load a pretrained checkpoint from a different path
+    if FLAGS.pretrain_checkpoint_path:
+        print_green(f"Loading pretrained checkpoint from: {FLAGS.pretrain_checkpoint_path}")
+        
+        # Find the latest checkpoint and extract its step number
+        latest_ckpt_path = checkpoints.latest_checkpoint(
+            os.path.abspath(FLAGS.pretrain_checkpoint_path)
+        )
+        if latest_ckpt_path is not None:
+            # Extract step number from checkpoint path (e.g., "checkpoint_149990" -> 149990)
+            ckpt_step = int(os.path.basename(latest_ckpt_path).split("_")[-1])
+            print_green(f"Found latest checkpoint at step {ckpt_step}")
+        else:
+            ckpt_step = 0
+            print_yellow("No checkpoint found, starting from step 0")
+        
+        ckpt = checkpoints.restore_checkpoint(
+            os.path.abspath(FLAGS.pretrain_checkpoint_path), 
+            agent.state,
+        )
+        agent = agent.replace(state=ckpt)
+        update_step = ckpt_step
+        print_green(f"Loaded pretrained checkpoint successfully, starting from step {update_step}")
+    elif FLAGS.pretrain_steps:
         if os.path.isdir(
             os.path.join(
                 FLAGS.checkpoint_path, f"checkpoint_{FLAGS.pretrain_steps}"
             )
         ):
             print_green(
-                f"BC checkpoint at {FLAGS.pretrain_steps} steps found, restoring BC checkpoint"
+                f"Checkpoint at {FLAGS.pretrain_steps} steps found, restoring checkpoint"
             )
             ckpt = checkpoints.restore_checkpoint(
                 os.path.abspath(FLAGS.checkpoint_path), agent.state, step=FLAGS.pretrain_steps
@@ -286,32 +455,35 @@ def learner(rng, agent: BCAgent, demo_buffer, wandb_logger=None):
         else:
             update_step = 0
             print_yellow(
-                f"No BC checkpoint at {FLAGS.pretrain_steps} steps found, starting from scratch"
+                f"No checkpoint at {FLAGS.pretrain_steps} steps found, starting pretraining from scratch"
             )
             for step in tqdm.tqdm(
                 range(FLAGS.pretrain_steps),
                 dynamic_ncols=True,
-                desc="bc_pretraining",
+                desc=f"{policy_type}_pretraining",
             ):
                 update_step += 1
                 batch = next(demo_iterator)
+                batch = pipeline.normalize_batch(batch)
                 agent, bc_update_info = agent.update(batch)
                 if update_step % config.log_period == 0 and wandb_logger:
-                    wandb_logger.log({"bc": bc_update_info}, step=update_step)
+                    wandb_logger.log({log_key: bc_update_info}, step=update_step)
             checkpoints.save_checkpoint(
                 os.path.abspath(FLAGS.checkpoint_path), agent.state, step=update_step, keep=20
             )
-            print_green("bc pretraining done and saved checkpoint")
+            print_green(f"{policy_type} pretraining done and saved checkpoint")
 
     agent = jax.block_until_ready(agent)
     server.publish_network(agent.state.params)
 
-    # wait till the replay buffer is filled with enough data
+    # Main HG-DAgger training loop
     timer = Timer()
-    for step in tqdm.tqdm(range(FLAGS.pretrain_steps+1, config.max_steps), dynamic_ncols=True, desc="learner"):
+    start_step = update_step + 1
+    for step in tqdm.tqdm(range(start_step, config.max_steps), dynamic_ncols=True, desc="learner"):
 
         with timer.context("train"):
             batch = next(demo_iterator)
+            batch = pipeline.normalize_batch(batch)
             agent, update_info = agent.update(
                 batch,
             )
@@ -345,31 +517,138 @@ def main(_):
     rng, sampling_rng = jax.random.split(rng)
 
     assert FLAGS.exp_name in CONFIG_MAPPING, 'Experiment folder not found.'
-    env = config.get_environment(fake_env=FLAGS.learner, 
-                                 save_video=False, 
-                                 classifier=FLAGS.actor)
+    
+    # Determine policy type and chunk settings
+    policy_type = FLAGS.policy_type
+    chunk_size = FLAGS.chunk_size
+    
+    # For standard BC, chunk_size is always 1
+    if policy_type == "bc":
+        chunk_size = 1
+        use_chunking = False
+    else:
+        use_chunking = True
+        assert chunk_size > 1, f"chunk_size must be > 1 for {policy_type}"
+    
+    if use_chunking:
+        print_green(f"Policy: {policy_type}, chunk_size={chunk_size}, strategy={FLAGS.chunk_strategy}")
+    
+    if FLAGS.exp_name == 'pick_cube_sim' or FLAGS.exp_name == 'so101_pick_cube_sim':
+        if FLAGS.actor:
+            env = config.get_environment(
+                fake_env=FLAGS.learner,
+                save_video=False,
+                classifier=True,
+            )
+        else:
+            env = config.get_environment(
+                fake_env=FLAGS.learner,
+                save_video=False,
+                classifier=True,
+                render_mode="rgb_array"
+            )
+    else:
+        env = config.get_environment(
+            fake_env=FLAGS.learner, 
+            save_video=False, 
+            classifier=FLAGS.actor
+        )
     env = RecordEpisodeStatistics(env)
 
+    # ---- Build data pipeline ----
+    if hasattr(config, 'get_data_pipeline'):
+        pipeline = config.get_data_pipeline(env)
+    else:
+        pipeline = DataPipeline()
+        al, ah = env.action_space.low, env.action_space.high
+        if not (np.allclose(al, -1.0) and np.allclose(ah, 1.0)):
+            pipeline.add(ActionNormalizer(env.action_space))
+            print_green(
+                f"Auto-added ActionNormalizer: [{al.min():.2f}..{ah.max():.2f}] → [-1, 1]"
+            )
+    norm_action_space = pipeline.get_action_space(env.action_space)
+    norm_obs_space = pipeline.get_obs_space(env.observation_space)
+
+    # ---- Create agent based on policy type ----
     rng, sampling_rng = jax.random.split(rng)
-    agent: BCAgent = make_bc_agent(
-        seed=FLAGS.seed,
-        sample_obs=env.observation_space.sample(),
-        sample_action=env.action_space.sample(),
-        image_keys=config.image_keys,
-        encoder_type=config.encoder_type,
-    )
+    
+    if policy_type == "flow_matching":
+        fm_down_dims = (
+            tuple(int(d) for d in FLAGS.fm_down_dims)
+            if FLAGS.fm_down_dims
+            else (256, 512, 1024)
+        )
+        fm_mlp_hidden_dims = (
+            tuple(int(d) for d in FLAGS.fm_mlp_hidden_dims)
+            if FLAGS.fm_mlp_hidden_dims
+            else (512, 512, 512, 512)
+        )
+        agent = make_flow_matching_agent(
+            seed=FLAGS.seed,
+            sample_obs=norm_obs_space.sample(),
+            sample_action=norm_action_space.sample(),
+            horizon=chunk_size,
+            image_keys=config.image_keys,
+            encoder_type="resnet18-spatial-softmax",
+            velocity_net_type=FLAGS.fm_velocity_net_type,
+            down_dims=fm_down_dims,
+            mlp_hidden_dims=fm_mlp_hidden_dims,
+            do_mask_loss_for_padding=FLAGS.fm_mask_padding,
+            num_inference_steps=FLAGS.fm_inference_steps,
+            freeze_encoder=FLAGS.fm_freeze_encoder,
+        )
+        if FLAGS.fm_use_pretrained_backbone:
+            agent = load_resnet18_params(agent, image_keys=config.image_keys)
+    elif policy_type == "bc_chunk":
+        agent = make_bc_chunk_agent(
+            seed=FLAGS.seed,
+            sample_obs=norm_obs_space.sample(),
+            sample_action=norm_action_space.sample(),
+            chunk_size=chunk_size,
+            image_keys=config.image_keys,
+            encoder_type=config.encoder_type,
+        )
+    else:  # policy_type == "bc"
+        agent = make_bc_agent(
+            seed=FLAGS.seed,
+            sample_obs=norm_obs_space.sample(),
+            sample_action=norm_action_space.sample(),
+            image_keys=config.image_keys,
+            encoder_type=config.encoder_type,
+        )
 
     # replicate agent across devices
     # need the jnp.array to avoid a bug where device_put doesn't recognize primitives
-    agent: BCAgent = jax.device_put(
+    agent = jax.device_put(
         jax.tree_util.tree_map(jnp.array, agent), sharding.replicate()
     )
+    
+    # ---- Create chunk manager for actor (if using chunking) ----
+    chunk_manager = None
+    if use_chunking:
+        if FLAGS.chunk_strategy == "fifo":
+            chunk_manager = FIFOChunkManager(chunk_size=chunk_size)
+        elif FLAGS.chunk_strategy == "receding":
+            chunk_manager = RecedingHorizonChunkManager(
+                chunk_size=chunk_size,
+                replan_interval=FLAGS.replan_interval,
+            )
+        else:
+            raise ValueError(f"Unknown chunk strategy: {FLAGS.chunk_strategy}")
 
     if FLAGS.learner:
         sampling_rng = jax.device_put(sampling_rng, device=sharding.replicate())
+        
+        # Wandb description includes policy type info
+        if policy_type == "flow_matching":
+            desc_suffix = f"_fm{chunk_size}"
+        elif policy_type == "bc_chunk":
+            desc_suffix = f"_chunk{chunk_size}"
+        else:
+            desc_suffix = ""
         wandb_logger = make_wandb_logger(
             project="hil-serl",
-            description=FLAGS.exp_name,
+            description=FLAGS.exp_name + desc_suffix,
             debug=FLAGS.debug,
         )
         demo_buffer = MemoryEfficientReplayBufferDataStore(
@@ -381,40 +660,49 @@ def main(_):
 
         assert FLAGS.demo_path is not None or FLAGS.demo_buffer_path is not None
 
-        for file in glob.glob(os.path.join(FLAGS.demo_buffer_path, "*.pkl")):
-            with open(file, "rb") as f:
-                transitions = pkl.load(f)
-                for transition in transitions:
-                    demo_buffer.insert(transition)
-        print_green(
-            f"Loaded previous demo buffer data. Demo buffer size: {len(demo_buffer)}"
-        )
-        for path in FLAGS.demo_path:
-            with open(path, "rb") as f:
-                transitions = pkl.load(f)
-                for transition in transitions:
-                    demo_buffer.insert(transition)
+        if FLAGS.demo_buffer_path:
+            for file in glob.glob(os.path.join(FLAGS.demo_buffer_path, "*.pkl")):
+                with open(file, "rb") as f:
+                    transitions = pkl.load(f)
+                    for transition in transitions:
+                        demo_buffer.insert(transition)
+            print_green(
+                f"Loaded previous demo buffer data. Demo buffer size: {len(demo_buffer)}"
+            )
+        if FLAGS.demo_path:
+            for path in FLAGS.demo_path:
+                with open(path, "rb") as f:
+                    transitions = pkl.load(f)
+                    for transition in transitions:
+                        demo_buffer.insert(transition)
         print(f"demo buffer size: {len(demo_buffer)}")
         
         # learner loop
-        print_green("starting learner loop")
+        print_green(f"starting learner loop ({policy_type})")
         learner(
             sampling_rng,
             agent,
             demo_buffer=demo_buffer,
             wandb_logger=wandb_logger,
+            pipeline=pipeline,
+            policy_type=policy_type,
+            chunk_size=chunk_size,
         )
 
     elif FLAGS.actor:
         sampling_rng = jax.device_put(sampling_rng, sharding.replicate())
         data_store = QueuedDataStore(50000)  # the queue size on the actor
         
+        print_green(f"starting actor loop ({policy_type}" + (f", chunk_size={chunk_size})" if use_chunking else ")"))
         actor(
             agent, 
             data_store,
             env, 
-            sampling_rng, 
-            )
+            sampling_rng,
+            pipeline=pipeline,
+            chunk_manager=chunk_manager,
+            policy_type=policy_type,
+        )
 
     else:
         raise NotImplementedError("Must be either a learner or an actor")

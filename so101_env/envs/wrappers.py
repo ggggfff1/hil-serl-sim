@@ -133,7 +133,7 @@ class KeyBoardIntervention(gym.ActionWrapper):
     ======  ===========  ====================
 
     ;       Toggle intervention mode (human vs. policy)
-    Enter   End episode (triggers done + human judge)
+    End     End episode (triggers done + human judge)
     """
 
     def __init__(self, env, action_indices=None):
@@ -141,7 +141,7 @@ class KeyBoardIntervention(gym.ActionWrapper):
 
         self.action_indices = action_indices
         self.intervened = False
-        self.request_episode_done = False  # Enter: 请求结束 episode
+        self.request_episode_done = False  # End: 请求结束 episode
         self.action_length = 1.0
         self.current_action = np.zeros(6, dtype=np.float64)
 
@@ -171,7 +171,7 @@ class KeyBoardIntervention(gym.ActionWrapper):
 
         if k is None:
             # Handle special keys
-            if key == self._kb.Key.enter:
+            if key == self._kb.Key.end:
                 self.request_episode_done = True
                 print("\n[Episode END] → 本轨迹结束，请评价 Success? (1/0)")
             return
@@ -231,7 +231,7 @@ class KeyBoardIntervention(gym.ActionWrapper):
         obs, rew, done, truncated, info = self.env.step(new_action)
         if replaced:
             info["intervene_action"] = new_action
-        # Enter 请求结束：强制 done=True，触发 HumanClassifierWrapper
+        # End 请求结束：强制 done=True，触发 HumanClassifierWrapper
         if self.request_episode_done:
             done = True
             self.request_episode_done = False
@@ -263,8 +263,8 @@ class SO101LeaderIntervention(gym.ActionWrapper):
     them to radians and pass absolute joint targets to the env step().
 
     Recording / episode control:
-      Enter  End episode
-      ;      Toggle intervention mode (leader vs. policy)
+      End   End episode
+      ;     Toggle intervention mode (leader vs. policy)
       m/n    Single key, no Enter: move leader to target (m) or skip (n)
     """
 
@@ -324,7 +324,7 @@ class SO101LeaderIntervention(gym.ActionWrapper):
     # ---- callbacks ----
 
     def _on_press(self, key):
-        if key == self._kb.Key.enter:
+        if key == self._kb.Key.end:
             self.request_episode_done = True
             print("\n[Episode END] → 本轨迹结束，请评价 Success? (1/0)")
             return
