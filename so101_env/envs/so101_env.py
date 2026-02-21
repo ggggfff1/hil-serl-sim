@@ -656,7 +656,7 @@ class So101LeaderEnv(So101Env):
         # Clamp per-step target changes to avoid large jumps.
         max_delta = (
 #            self._action_scale*2.5
-            self._action_scale * 2.5
+            self._action_scale * 1.25
             if self._max_abs_target_delta is None
             else self._max_abs_target_delta
         )

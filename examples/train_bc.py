@@ -96,6 +96,10 @@ flags.DEFINE_list(
     "fm_mlp_hidden_dims", None,
     "MLP hidden layer widths when fm_velocity_net_type=mlp, e.g. '256,256,256'."
 )
+flags.DEFINE_string(
+    "fm_encoder_type", "resnet18-spatial-softmax",
+    "Encoder type: 'resnet18-spatial-softmax' (11M params) or 'resnet10-spatial-softmax' (5M, faster)."
+)
 
 flags.DEFINE_boolean(
     "debug", False, "Debug mode."
@@ -359,7 +363,7 @@ def main(_):
             sample_action=norm_action_space.sample(),
             horizon=chunk_size,
             image_keys=config.image_keys,
-            encoder_type="resnet18-spatial-softmax",
+            encoder_type=FLAGS.fm_encoder_type,
             velocity_net_type=FLAGS.fm_velocity_net_type,
             down_dims=fm_down_dims,
             mlp_hidden_dims=fm_mlp_hidden_dims,
@@ -368,7 +372,10 @@ def main(_):
             freeze_encoder=FLAGS.fm_freeze_encoder,
         )
         if FLAGS.fm_use_pretrained_backbone:
-            bc_agent = load_resnet18_params(bc_agent, image_keys=config.image_keys)
+            if "resnet18" in FLAGS.fm_encoder_type:
+                bc_agent = load_resnet18_params(bc_agent, image_keys=config.image_keys)
+            elif "resnet10" in FLAGS.fm_encoder_type:
+                bc_agent = load_resnet10_params(bc_agent, image_keys=config.image_keys)
     elif policy_type == "bc_chunk":
         bc_agent = make_bc_chunk_agent(
             seed=FLAGS.seed,

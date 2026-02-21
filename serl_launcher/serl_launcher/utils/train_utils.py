@@ -213,18 +213,45 @@ def load_resnet10_params(agent, image_keys=("image",), public=True):
         f"Loaded {param_count/1e6}M parameters from ResNet-10 pretrained on ImageNet-1K"
     )
 
+    from flax.traverse_util import flatten_dict, unflatten_dict
+
     new_params = agent.state.params
+    flat = flatten_dict(new_params)
 
     for image_key in image_keys:
-        new_encoder_params = new_params["modules_actor"]["encoder"][
-            f"encoder_{image_key}"
-        ]
-        if "pretrained_encoder" in new_encoder_params:
-            new_encoder_params = new_encoder_params["pretrained_encoder"]
-        for k in new_encoder_params:
-            if k in encoder_params:
-                new_encoder_params[k] = encoder_params[k]
-                print(f"replaced {k} in pretrained_encoder")
+        # Dynamically find the backbone path for this image_key.
+        # Works with both BC agents (encoder/encoder_{key}/...) and FM agents (image_encoders_{key}/backbone/...).
+        prefix = None
+        for path in flat:
+            if path[-2:] == ("conv_init", "kernel") and any(image_key in part for part in path):
+                prefix = path[:-2]
+                break
 
+        if prefix is None:
+            # Fallback: try old BC-style path
+            try:
+                old_path = ("modules_actor", "encoder", f"encoder_{image_key}")
+                test_key = old_path + ("conv_init", "kernel")
+                if test_key in flat:
+                    prefix = old_path
+            except:
+                pass
+
+        if prefix is None:
+            print(f"WARNING: could not find backbone params for image_key='{image_key}'")
+            continue
+
+        replaced = 0
+        # encoder_params has structure like {conv_init: {kernel: ...}, ResNetBlock_0: {...}, ...}
+        flat_enc = flatten_dict(encoder_params)
+        for suffix, val in flat_enc.items():
+            full_path = prefix + suffix
+            if full_path in flat:
+                flat[full_path] = np.array(val)
+                replaced += 1
+
+        print(f"replaced {replaced} param arrays for {image_key}")
+
+    new_params = unflatten_dict(flat)
     agent = agent.replace(state=agent.state.replace(params=new_params))
     return agent

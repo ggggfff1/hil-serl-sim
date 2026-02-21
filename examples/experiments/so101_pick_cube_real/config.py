@@ -104,7 +104,7 @@ class TrainConfig(DefaultTrainingConfig):
             env_config.DISPLAY_IMAGE = False
         env = So101LeaderEnv(
 #            hz=10,
-            hz=15,
+            hz=25,
             fake_env=fake_env,
             save_video=save_video,
             config=env_config,

@@ -465,6 +465,21 @@ class FlowMatchingAgent(flax.struct.PyTreeNode):
                 )
                 for image_key in image_keys
             }
+        elif encoder_type == "resnet10-spatial-softmax":
+            from serl_launcher.vision.resnet_v1 import ResNetEncoder, ResNetBlock
+            image_encoders = {
+                image_key: FMRgbEncoder(
+                    backbone=ResNetEncoder(
+                        stage_sizes=(1, 1, 1, 1),  # ResNet10: 4 stages × 1 block
+                        block_cls=ResNetBlock,
+                        pre_pooling=False,
+                        pooling_method="none",
+                        name=f"backbone_{image_key}",
+                    ),
+                    num_keypoints=32,
+                )
+                for image_key in image_keys
+            }
         else:
             raise NotImplementedError(f"Unknown encoder type: {encoder_type}")
 
