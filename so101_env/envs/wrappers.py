@@ -385,6 +385,48 @@ class SO101LeaderIntervention(gym.ActionWrapper):
         target_norm = self._base_env._radians_to_normalized(target_qpos_rad)
         self._prompt_and_move_leader_to_normalized(target_norm, prompt)
 
+    def _wait_space_with_leader_control(self) -> np.ndarray:
+        """等待 space 按键，同时允许 leader 实时控制 follower 位置。
+        
+        Returns:
+            当前的 observation
+        """
+        from pynput import keyboard
+
+        space_pressed = [False]
+
+        def on_press(key):
+            if key == keyboard.Key.space:
+                space_pressed[0] = True
+
+        listener = keyboard.Listener(on_press=on_press)
+        listener.start()
+
+        print("Use leader to position follower, then press SPACE to start trajectory...")
+
+        # 确保 leader torque 是关闭的，让用户可以手动移动 leader
+        try:
+            self._leader.bus.disable_torque()
+        except Exception:
+            pass
+
+        while not space_pressed[0]:
+            # 读取 leader 位置
+            leader_qpos = self._read_leader_qpos()
+            # 直接发送给 follower（绕过 step，不影响 episode 计数）
+            self._base_env._send_joint_command(leader_qpos)
+            time.sleep(1.0 / max(self._base_env.hz, 1))
+
+        listener.stop()
+        print("space - Trajectory started!")
+
+        # 同步 target_qpos 为当前实际位置，避免开始后跳变
+        current_qpos = self._base_env._read_joint_positions().astype(np.float32)
+        self._base_env._target_qpos = current_qpos
+
+        # 返回当前 observation
+        return self._base_env._get_obs()
+
     # ---- ActionWrapper interface ----
 
     def action(self, action: np.ndarray):
@@ -443,7 +485,10 @@ class SO101LeaderIntervention(gym.ActionWrapper):
         elif hasattr(base, "env_step"):
             base.env_step = 0
             print("env_step reset to 0")
-        _wait_single_key_space("Environment reset. Press SPACE to start trajectory... ")
+        
+        # 等待 space 时允许 leader 控制 follower，支持自定义初始位置
+        obs = self._wait_space_with_leader_control()
+        
         return obs, info
 
     def close(self):

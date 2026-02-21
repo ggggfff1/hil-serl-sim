@@ -46,7 +46,8 @@ def main(_):
     trajectory = []
     returns = 0
     while success_count < success_needed:
-        actions = np.zeros(env.action_space.sample().shape) 
+        actions = np.zeros(env.action_space.sample().shape)
+        actions, _= env.action(actions)
         next_obs, rew, done, truncated, info = env.step(actions)
 
         # 采集每一步，done 的最后一步也要保存

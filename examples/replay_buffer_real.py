@@ -108,8 +108,40 @@ def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video
     print_yellow(f"Replaying Episode {episode_idx} (Length: {len(episode)} steps)")
     print_yellow(f"{'='*60}\n")
     
+    # 获取底层 env
+    base_env = env
+    while hasattr(base_env, "env"):
+        base_env = base_env.env
+    
+    # 获取录制时的初始关节位置
+    # state 展平顺序按字母序: joint_delta(0:6), joint_pos(6:12)
+    recorded_init_state = None
+    if len(episode) > 0 and "observations" in episode[0]:
+        first_obs = episode[0]["observations"]
+        if "state" in first_obs:
+            recorded_init_state = first_obs["state"]
+            if recorded_init_state.ndim > 1:
+                recorded_init_state = recorded_init_state.squeeze()
+            # joint_pos 在 state[6:12]
+            if recorded_init_state.shape[0] >= 12:
+                recorded_init_state = recorded_init_state[6:12]
+            print_yellow(f"Recorded initial joint positions: {np.round(recorded_init_state, 4)}")
+    
     # Reset environment
     _, _ = env.reset()
+    
+    # 移动到录制时的初始位置
+    if recorded_init_state is not None and hasattr(base_env, "_send_joint_command"):
+        print_green("Moving to recorded initial position...")
+        current_qpos = base_env._read_joint_positions()
+        steps = 25
+        for i in range(steps):
+            interp = current_qpos + (recorded_init_state - current_qpos) * (i + 1) / steps
+            base_env._send_joint_command(interp.astype(np.float32))
+            time.sleep(1.0 / base_env.hz)
+        # 同步 _target_qpos，避免 step() 中的 clamp 导致回弹
+        base_env._target_qpos = recorded_init_state.astype(np.float32)
+        print_green("Reached recorded initial position.")
     
     # Video saving setup (save from recorded images in transitions)
     video_writers = {}

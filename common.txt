@@ -2,7 +2,9 @@ collect_data:
 
 python ../../record_demos_real.py --exp_name=so101_pick_cube_real
 
+replay_data
 
+python
 
 train:
 
@@ -14,3 +16,4 @@ eval:
 
 python ../../train_bc.py   --exp_name so101_pick_cube_real   --bc_checkpoint_path /home/zhang/robot/hil-serl-sim/examples/experiments/so101_pick_cube_real/fm_ckpt_cs16   --train_steps 50000   --chunk_size 16   --demo_path /home/zhang/robot/hil-serl-sim/examples/experiments/so101_pick_cube_real/0220_demo   --fm_inference_steps 10   --policy_type flow_matching   --fm_down_dims 128,256,512 --fm_use_pretrained_backbone --eval_n_trajs=5
 python ../../train_bc.py   --exp_name so101_pick_cube_real   --bc_checkpoint_path /home/zhang/robot/hil-serl-sim/examples/experiments/so101_pick_cube_real/fm_ckpt_cs16_vecmlp   --train_steps 50000   --chunk_size 16   --demo_path /home/zhang/robot/hil-serl-sim/examples/experiments/so101_pick_cube_real/0220_demo   --fm_inference_steps 10   --policy_type flow_matching   --fm_velocity_net_type mlp --fm_use_pretrained_backbone --eval_n_trajs=5
+python ../../train_bc.py   --exp_name so101_pick_cube_real   --bc_checkpoint_path /home/zhang/robot/hil-serl-sim/examples/experiments/so101_pick_cube_real/0221_fm_ckpt_cs16_resetnet10   --train_steps 50000   --chunk_size 32   --demo_path /home/zhang/robot/hil-serl-sim/examples/experiments/so101_pick_cube_real/0221_demo   --fm_inference_steps 10   --policy_type flow_matching   --fm_down_dims 128,256,512 --fm_use_pretrained_backbone --fm_encoder_type resnet10-spatial-softmax  --eval_n_trajs=5 --exec_chunk_size=16
