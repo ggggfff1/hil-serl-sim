@@ -437,8 +437,8 @@ class So101Env(gym.Env):
                     if key in self.config.IMAGE_CROP
                     else rgb
                 )
-                elapsed_ms = (time.perf_counter() - read_start) * 1000.0
-                logger.info("Camera '%s' read+crop took %.2f ms", key, elapsed_ms)
+                # elapsed_ms = (time.perf_counter() - read_start) * 1000.0
+                # logger.info("Camera '%s' read+crop took %.2f ms", key, elapsed_ms)
                 resized = cv2.resize(cropped, (128, 128))
                 images[key] = resized                       # RGB
                 display_images[key] = cv2.cvtColor(resized, cv2.COLOR_RGB2BGR)

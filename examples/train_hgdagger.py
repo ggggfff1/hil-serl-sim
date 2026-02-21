@@ -71,7 +71,10 @@ flags.DEFINE_integer(
     "replan_interval", 1,
     "For receding horizon: replan every N steps."
 )
-
+flags.DEFINE_integer(
+    "exec_chunk_size", None,
+    "Number of actions to actually execute from each chunk. If not set, defaults to chunk_size. Must be <= chunk_size."
+)
 # Flow Matching specific flags
 flags.DEFINE_integer(
     "fm_inference_steps", 10,
@@ -634,10 +637,10 @@ def main(_):
     chunk_manager = None
     if use_chunking:
         if FLAGS.chunk_strategy == "fifo":
-            chunk_manager = FIFOChunkManager(chunk_size=chunk_size)
+            chunk_manager = FIFOChunkManager(chunk_size=chunk_size,exec_chunk_size=FLAGS.exec_chunk_size)
         elif FLAGS.chunk_strategy == "receding":
             chunk_manager = RecedingHorizonChunkManager(
-                chunk_size=chunk_size,
+                chunk_size=chunk_size,exec_chunk_size=FLAGS.exec_chunk_size,
                 replan_interval=FLAGS.replan_interval,
             )
         else:

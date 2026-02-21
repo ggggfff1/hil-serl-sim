@@ -5,8 +5,16 @@ a new chunk from the agent. Actions are returned one at a time for environment
 interaction. The chunk manager only handles normalized actions - denormalization
 happens before env.step() outside this class.
 
+The manager supports different chunk sizes for policy output and execution:
+- chunk_size: Number of actions the policy outputs (e.g., 32)
+- exec_chunk_size: Number of actions actually executed (e.g., 16)
+
+This allows the policy to predict longer horizons while only executing a portion,
+which can improve reactivity and reduce compounding errors.
+
 Example usage:
-    chunk_manager = FIFOChunkManager(chunk_size=10)
+    # Policy outputs 32 actions, but only execute the first 16
+    chunk_manager = FIFOChunkManager(chunk_size=32, exec_chunk_size=16)
     
     while not done:
         action = chunk_manager.get_action(agent, obs, rng)
@@ -31,12 +39,22 @@ class BaseChunkManager(ABC):
     such as FIFO, receding horizon, etc.
     """
     
-    def __init__(self, chunk_size: int):
+    def __init__(self, chunk_size: int, exec_chunk_size: Optional[int] = None):
         """
         Args:
             chunk_size: Number of actions in each chunk predicted by the policy.
+            exec_chunk_size: Number of actions to actually execute from each chunk.
+                             If None, defaults to chunk_size (execute all actions).
+                             Must be <= chunk_size.
         """
         self.chunk_size = chunk_size
+        self.exec_chunk_size = exec_chunk_size if exec_chunk_size is not None else chunk_size
+        
+        if self.exec_chunk_size > self.chunk_size:
+            raise ValueError(
+                f"exec_chunk_size ({self.exec_chunk_size}) must be <= chunk_size ({self.chunk_size})"
+            )
+        
         self._queue = deque()
     
     @abstractmethod
@@ -76,6 +94,21 @@ class BaseChunkManager(ABC):
     def is_empty(self) -> bool:
         """Whether the action queue is empty."""
         return len(self._queue) == 0
+    
+    def _select_exec_actions(self, chunk: np.ndarray) -> np.ndarray:
+        """Select actions to execute from the full chunk.
+        
+        Default behavior: select the first `exec_chunk_size` actions.
+        Subclasses can override this method to implement different selection
+        strategies (e.g., middle actions, last actions, strided selection, etc.).
+        
+        Args:
+            chunk: Full action chunk of shape (chunk_size, action_dim).
+            
+        Returns:
+            Selected actions of shape (exec_chunk_size, action_dim).
+        """
+        return chunk[:self.exec_chunk_size]
     
     def _request_chunk(
         self,
@@ -136,7 +169,9 @@ class FIFOChunkManager(BaseChunkManager):
             chunk = self._request_chunk(agent, observations, rng, **agent_kwargs)
             print(chunk.shape)
             print(f"get_chunk_time: {time.time()-start_time}")
-            for action in chunk:
+            # Select only exec_chunk_size actions to execute
+            exec_actions = self._select_exec_actions(chunk)
+            for action in exec_actions:
                 self._queue.append(action)
             print(f"get_all_time: {time.time() - start_time}")
         
@@ -151,15 +186,17 @@ class RecedingHorizonChunkManager(BaseChunkManager):
     This provides more reactive behavior at the cost of more computation.
     """
     
-    def __init__(self, chunk_size: int, replan_interval: int = 1):
+    def __init__(self, chunk_size: int, exec_chunk_size: Optional[int] = None, replan_interval: int = 1):
         """
         Args:
             chunk_size: Number of actions in each chunk.
+            exec_chunk_size: Number of actions to actually execute from each chunk.
+                             If None, defaults to chunk_size.
             replan_interval: How many actions to execute before replanning.
                              1 = replan every step (most reactive).
         """
-        super().__init__(chunk_size)
-        self.replan_interval = min(replan_interval, chunk_size)
+        super().__init__(chunk_size, exec_chunk_size)
+        self.replan_interval = min(replan_interval, self.exec_chunk_size)
         self._steps_since_replan = 0
     
     def get_action(
@@ -173,7 +210,9 @@ class RecedingHorizonChunkManager(BaseChunkManager):
         if self.is_empty or self._steps_since_replan >= self.replan_interval:
             self._queue.clear()
             chunk = self._request_chunk(agent, observations, rng, **agent_kwargs)
-            for action in chunk:
+            # Select only exec_chunk_size actions to execute
+            exec_actions = self._select_exec_actions(chunk)
+            for action in exec_actions:
                 self._queue.append(action)
             self._steps_since_replan = 0
         
@@ -195,14 +234,16 @@ class TemporalEnsembleChunkManager(BaseChunkManager):
     This is inspired by ACT (Action Chunking with Transformers) paper.
     """
     
-    def __init__(self, chunk_size: int, temporal_weight: float = 0.5):
+    def __init__(self, chunk_size: int, exec_chunk_size: Optional[int] = None, temporal_weight: float = 0.5):
         """
         Args:
             chunk_size: Number of actions in each chunk.
+            exec_chunk_size: Number of actions to actually use from each chunk.
+                             If None, defaults to chunk_size.
             temporal_weight: Weight for temporal averaging (0-1).
                              0 = use only new prediction, 1 = use only old prediction.
         """
-        super().__init__(chunk_size)
+        super().__init__(chunk_size, exec_chunk_size)
         self.temporal_weight = temporal_weight
         self._pending_actions = []  # List of (remaining_steps, action_array) tuples
     
@@ -216,8 +257,11 @@ class TemporalEnsembleChunkManager(BaseChunkManager):
         # Request new chunk
         chunk = self._request_chunk(agent, observations, rng, **agent_kwargs)
         
+        # Select only exec_chunk_size actions to use
+        exec_actions = self._select_exec_actions(chunk)
+        
         # Add new predictions to pending actions
-        for i, action in enumerate(chunk):
+        for i, action in enumerate(exec_actions):
             self._pending_actions.append((i, action.copy()))
         
         # Collect all predictions for the current timestep (remaining_steps == 0)
