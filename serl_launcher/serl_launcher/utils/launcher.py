@@ -11,6 +11,7 @@ from serl_launcher.common.wandb import WandBLogger
 from serl_launcher.agents.continuous.bc import BCAgent
 from serl_launcher.agents.continuous.bc_chunk import BCChunkAgent
 from serl_launcher.agents.continuous.flow_matching import FlowMatchingAgent
+from serl_launcher.agents.continuous.acfql import ACFQLAgent
 from serl_launcher.agents.continuous.sac import SACAgent
 from serl_launcher.agents.continuous.sac_hybrid_single import SACAgentHybridSingleArm
 from serl_launcher.agents.continuous.sac_hybrid_dual import SACAgentHybridDualArm
@@ -181,6 +182,158 @@ def make_flow_matching_agent(
         optimizer_weight_decay=optimizer_weight_decay,
         augmentation_function=make_batch_augmentation_func(image_keys),
     )
+
+
+def make_acfql_agent(
+    seed,
+    sample_obs,
+    sample_action,
+    horizon: int = 16,
+    image_keys=("image",),
+    encoder_type="resnet10-spatial-softmax",
+    # Velocity network selection
+    velocity_net_type="unet",
+    down_dims=(256, 512, 1024),
+    kernel_size=5,
+    n_groups=8,
+    time_embed_dim=256,
+    mlp_hidden_dims=(512, 512, 512, 512),
+    # One-step network settings
+    onestep_hidden_dims=(512, 512, 512, 512),
+    # Critic settings
+    critic_hidden_dims=(512, 512, 512),
+    num_qs=2,
+    # Training settings
+    discount=0.99,
+    tau=0.005,
+    alpha=100.0,
+    q_loss_weight=1.0,
+    q_agg="min",
+    flow_steps=10,
+    actor_type="distill-ddpg",
+    do_mask_loss_for_padding=False,
+    # Optimizer settings
+    learning_rate=3e-4,
+    weight_decay=1e-4,
+    backbone_lr_scale=0.1,
+):
+    """Create an ACFQL (Action Chunking Flow Q-Learning) agent.
+    
+    ACFQL combines Flow Matching policy with Q-learning for action chunk generation.
+    Uses shared encoder with stop_gradient for critic to avoid gradient conflicts.
+    
+    Args:
+        seed: Random seed.
+        sample_obs: Sample observation for initialization.
+        sample_action: Sample action for getting action_dim.
+        horizon: Number of actions in each chunk (chunk_size).
+        image_keys: Keys for image observations.
+        encoder_type: Type of visual encoder.
+        velocity_net_type: "unet" or "mlp" for velocity network.
+        down_dims: UNet channel widths (when velocity_net_type="unet").
+        mlp_hidden_dims: MLP hidden dims (when velocity_net_type="mlp").
+        onestep_hidden_dims: Hidden dims for one-step distillation network.
+        critic_hidden_dims: Hidden dims for Q-network.
+        num_qs: Number of Q-network ensemble members.
+        discount: Discount factor for TD learning.
+        tau: Target network update rate.
+        alpha: Distillation loss coefficient.
+        q_loss_weight: Q loss coefficient.
+        q_agg: Q aggregation method ("min" or "mean").
+        flow_steps: Number of Euler steps for flow inference.
+        actor_type: Actor type ("distill-ddpg" or "best-of-n").
+        do_mask_loss_for_padding: Whether to mask loss for padded actions.
+        learning_rate: Learning rate.
+        weight_decay: Weight decay.
+        backbone_lr_scale: Scale factor for backbone learning rate (default 0.1).
+        
+    Returns:
+        ACFQLAgent instance.
+    """
+    return ACFQLAgent.create(
+        jax.random.PRNGKey(seed),
+        sample_obs,
+        sample_action,
+        horizon=horizon,
+        encoder_type=encoder_type,
+        image_keys=image_keys,
+        use_proprio=True,
+        velocity_net_type=velocity_net_type,
+        down_dims=down_dims,
+        kernel_size=kernel_size,
+        n_groups=n_groups,
+        time_embed_dim=time_embed_dim,
+        mlp_hidden_dims=mlp_hidden_dims,
+        onestep_hidden_dims=onestep_hidden_dims,
+        critic_hidden_dims=critic_hidden_dims,
+        num_qs=num_qs,
+        discount=discount,
+        tau=tau,
+        alpha=alpha,
+        q_loss_weight=q_loss_weight,
+        q_agg=q_agg,
+        flow_steps=flow_steps,
+        actor_type=actor_type,
+        do_mask_loss_for_padding=do_mask_loss_for_padding,
+        learning_rate=learning_rate,
+        weight_decay=weight_decay,
+        backbone_lr_scale=backbone_lr_scale,
+        augmentation_function=make_batch_augmentation_func(image_keys),
+    )
+
+
+def load_fm_params_to_acfql(acfql_agent, fm_checkpoint_path, image_keys=("image",)):
+    """Load pretrained FlowMatching checkpoint parameters into ACFQL agent.
+    
+    This function loads encoder and velocity network parameters from a 
+    pretrained FlowMatching checkpoint and transfers them to ACFQL agent.
+    
+    Args:
+        acfql_agent: ACFQLAgent instance to load parameters into.
+        fm_checkpoint_path: Path to FlowMatching checkpoint directory.
+        image_keys: Image keys used in the model.
+        
+    Returns:
+        ACFQLAgent with loaded parameters.
+    """
+    from flax.training import checkpoints
+    from flax.core import freeze, unfreeze
+    import os
+    
+    fm_state = checkpoints.restore_checkpoint(
+        os.path.abspath(fm_checkpoint_path),
+        target=None,
+    )
+    
+    if fm_state is None:
+        raise ValueError(f"Could not load checkpoint from {fm_checkpoint_path}")
+    
+    fm_params = fm_state.get("params", fm_state)
+    acfql_params = unfreeze(acfql_agent.state.params)
+    
+    if "modules_actor" in fm_params:
+        fm_actor_params = fm_params["modules_actor"]
+        
+        for image_key in image_keys:
+            backbone_key = f"backbone_{image_key}"
+            if backbone_key in fm_actor_params.get("image_encoders", {}):
+                if "encoder" in acfql_params and "image_encoders" in acfql_params["encoder"]:
+                    if image_key in acfql_params["encoder"]["image_encoders"]:
+                        acfql_params["encoder"]["image_encoders"][image_key]["backbone"] = \
+                            fm_actor_params["image_encoders"][image_key]["backbone"]
+                        print(f"Loaded encoder backbone for {image_key}")
+        
+        if "velocity_net" in fm_actor_params:
+            if "actor_bc_flow" in acfql_params and "velocity_net" in acfql_params["actor_bc_flow"]:
+                acfql_params["actor_bc_flow"]["velocity_net"] = fm_actor_params["velocity_net"]
+                print("Loaded velocity network parameters")
+    
+    new_state = acfql_agent.state.replace(
+        params=freeze(acfql_params),
+        target_params=freeze(acfql_params),
+    )
+    
+    return acfql_agent.replace(state=new_state)
 
 
 def make_sac_pixel_agent(
