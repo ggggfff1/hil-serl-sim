@@ -238,6 +238,15 @@ def actor(agent, data_store, env, sampling_rng, pipeline=None, chunk_manager=Non
         else 0
     )
 
+    # Load pretrained checkpoint for actor (avoid random weights at startup)
+    if FLAGS.pretrain_checkpoint_path:
+        print_green(f"Actor: Loading pretrained checkpoint from {FLAGS.pretrain_checkpoint_path}")
+        ckpt = checkpoints.restore_checkpoint(
+            os.path.abspath(FLAGS.pretrain_checkpoint_path),
+            agent.state,
+        )
+        agent = agent.replace(state=ckpt)
+        print_green("Actor: Pretrained checkpoint loaded successfully")
 
     client = TrainerClient(
         "actor_env",
