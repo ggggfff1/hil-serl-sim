@@ -267,6 +267,10 @@ class FlowMatchingAgent(flax.struct.PyTreeNode):
             or (batch, horizon, action_dim) for batched obs.
         """
         if seed is None:
+            # Low-priority footgun: this falls back to self.state.rng, but the
+            # key is not advanced or written back. Repeated calls can therefore
+            # reuse the same PRNG key and become unintentionally deterministic
+            # for identical inputs unless callers provide a fresh seed.
             seed = self.state.rng
         
         steps = (
@@ -306,6 +310,8 @@ class FlowMatchingAgent(flax.struct.PyTreeNode):
             obs_batched = observations
             batch_size = first_img_shape[0]
 
+        # Sampling starts from Gaussian noise, so reusing the same fallback RNG
+        # here can replay the full trajectory exactly for identical observations.
         x_t = jax.random.normal(rng, (batch_size, horizon, action_dim))
 
         params = (
