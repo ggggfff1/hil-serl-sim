@@ -58,8 +58,19 @@ def load_pkl_data(pkl_file):
     
     print_green(f"Loading pkl file: {pkl_file}")
     with open(pkl_file, "rb") as f:
-        transitions = pkl.load(f)
-    
+        data = pkl.load(f)
+
+    # 兼容 v2 格式 {"format_version": "2.0", "metadata": ..., "transitions": [...]}
+    if isinstance(data, dict) and "transitions" in data:
+        transitions = data["transitions"]
+        metadata = data.get("metadata", {})
+        if metadata:
+            print_green(f"Dataset metadata: {metadata}")
+    elif isinstance(data, list):
+        transitions = data
+    else:
+        raise ValueError(f"Unrecognized pkl format in {pkl_file}.")
+
     print_green(f"Total transitions loaded: {len(transitions)}")
     return transitions
 

@@ -446,13 +446,10 @@ def main(_):
         demo_files = sorted(glob.glob(os.path.join(demo_dir, "*.pkl")))
         assert len(demo_files) > 0, f"No .pkl files found in {demo_dir}"
 
+        from serl_launcher.data.data_store import populate_data_store as _populate
+
         print_green(f"Loading demos from: {demo_dir} ({len(demo_files)} files)")
-        for path in demo_files:
-            with open(path, "rb") as f:
-                transitions = pkl.load(f)
-                for transition in transitions:
-                    if np.linalg.norm(transition['actions']) > 0.0:
-                        bc_replay_buffer.insert(transition)
+        _populate(bc_replay_buffer, demo_files, default_task_id=0)
         print(f"bc replay buffer size: {len(bc_replay_buffer)}")
 
         # learner loop

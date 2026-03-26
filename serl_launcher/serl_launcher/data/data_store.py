@@ -48,6 +48,7 @@ class MemoryEfficientReplayBufferDataStore(MemoryEfficientReplayBuffer, DataStor
         action_space: gym.Space,
         capacity: int,
         image_keys: Iterable[str] = ("image",),
+        metadata: dict = None,
         **kwargs,
     ):
         MemoryEfficientReplayBuffer.__init__(
@@ -55,6 +56,7 @@ class MemoryEfficientReplayBufferDataStore(MemoryEfficientReplayBuffer, DataStor
         )
         DataStoreBase.__init__(self, capacity)
         self._lock = Lock()
+        self.metadata = metadata or {}
 
     # ensure thread safety
     def insert(self, *args, **kwargs):
@@ -114,22 +116,47 @@ class MemoryEfficientReplayBufferDataStore(MemoryEfficientReplayBuffer, DataStor
 
 def populate_data_store(
     data_store: DataStoreBase,
-    demos_path: str,
+    demos_path,
+    *,
+    task_id_remap: dict = None,
+    default_task_id: int = None,
 ):
+    """Populate demonstrations into *data_store*.
+
+    Supports both legacy (``list[dict]``) and v2 pkl formats transparently.
+
+    Parameters
+    ----------
+    demos_path : str or list[str]
+        One or more paths to ``.pkl`` files.
+    task_id_remap : dict, optional
+        ``{old_task_id: new_task_id}`` mapping applied to each transition.
+    default_task_id : int, optional
+        If a transition has no ``task_id`` field, assign this value.
+        Only effective when the data store has a ``task_id`` column.
     """
-    Utility function to populate demonstrations data into data_store.
-    :return data_store
-    """
-    import pickle as pkl
-    import numpy as np
-    from copy import deepcopy
+    from serl_launcher.utils.demo_utils import load_demo_dataset
+
+    if isinstance(demos_path, str):
+        demos_path = [demos_path]
 
     for demo_path in demos_path:
-        with open(demo_path, "rb") as f:
-            demo = pkl.load(f)
-            for transition in demo:
-                data_store.insert(transition)
-        print(f"Loaded {len(data_store)} transitions.")
+        ds = load_demo_dataset(demo_path)
+        transitions = ds["transitions"]
+
+        if hasattr(data_store, "metadata") and ds.get("metadata"):
+            for k, v in ds["metadata"].items():
+                data_store.metadata.setdefault(k, v)
+
+        for transition in transitions:
+            if default_task_id is not None:
+                transition.setdefault("task_id", default_task_id)
+            if task_id_remap and "task_id" in transition:
+                old = int(transition["task_id"])
+                transition["task_id"] = task_id_remap.get(old, old)
+            data_store.insert(transition)
+
+        print(f"Loaded {len(data_store)} transitions from {demo_path}.")
     return data_store
 
 

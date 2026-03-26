@@ -37,6 +37,7 @@ from serl_launcher.networks.smolvla_flow_matching import (
     VLAFlowMatching,
     VLAFlowMatchingConfig,
 )
+from serl_launcher.utils.task_token_utils import inject_language_tokens
 
 
 _TOKENIZER_CACHE: dict[str, Any] = {}
@@ -166,9 +167,22 @@ def _summarize_keys(keys: list[str], *, limit: int = 8) -> str:
     return ", ".join(shown) + suffix
 
 
-def _prepare_training_batch(batch: Batch, config: dict) -> Batch:
+def _prepare_training_batch(
+    batch: Batch,
+    config: dict,
+    *,
+    task_token_map: Optional[dict] = None,
+) -> Batch:
     processed = dict(batch)
     processed["images"] = _prepare_images(processed["images"])
+
+    if (
+        task_token_map is not None
+        and "lang_tokens" not in processed
+        and "task_id" in processed
+    ):
+        inject_language_tokens(processed, task_token_map)
+
     processed["lang_tokens"], processed["lang_masks"] = _prepare_language_inputs(
         lang_tokens=processed.get("lang_tokens"),
         lang_masks=processed.get("lang_masks"),
@@ -223,14 +237,22 @@ class SmolVLAAgent(flax.struct.PyTreeNode):
     Attributes:
         state: JaxRLTrainState with all model parameters.
         config: non-pytree dict with hyperparameters.
+        task_map: ``{task_id: task_str}`` pure text mapping.
+            Preserved across checkpoints so that a loaded agent still knows
+            which tasks it was trained on.
+        task_token_map: ``{task_id: {"lang_tokens": ..., "lang_masks": ...}}``
+            pre-tokenized lookup table built at training startup.
     """
     state: JaxRLTrainState
     config: dict = nonpytree_field()
+    task_map: Optional[dict] = nonpytree_field()
+    task_token_map: Optional[dict] = nonpytree_field()
 
     # ── Update ─────────────────────────────────────────────────────────────
 
     def update(self, batch: Batch, pmap_axis: str = None):
-        batch = _prepare_training_batch(batch, self.config)
+        batch = _prepare_training_batch(batch, self.config,
+                                        task_token_map=self.task_token_map)
         return self._update_jit(batch, pmap_axis=pmap_axis)
 
     @partial(jax.jit, static_argnames="pmap_axis")
@@ -323,6 +345,7 @@ class SmolVLAAgent(flax.struct.PyTreeNode):
         state: Optional[jnp.ndarray] = None,
         *,
         task: Optional[str | list[str] | tuple[str, ...]] = None,
+        task_id: Optional[int] = None,
         seed: Optional[PRNGKey] = None,
         num_inference_steps: Optional[int] = None,
     ) -> jnp.ndarray:
@@ -334,6 +357,8 @@ class SmolVLAAgent(flax.struct.PyTreeNode):
             lang_tokens: (B, L) int32.
             lang_masks: (B, L) bool.
             state: (B, state_dim) float.
+            task: raw task string(s) for on-the-fly tokenization.
+            task_id: integer task id to look up in task_token_map.
             seed: PRNG key.
             num_inference_steps: override default steps.
 
@@ -343,12 +368,14 @@ class SmolVLAAgent(flax.struct.PyTreeNode):
         if state is None:
             raise ValueError("`state` must be provided for SmolVLA inference.")
         if seed is None:
-            # Low-priority footgun: this reuses self.state.rng as-is. Because the
-            # key is not split or written back after sampling, repeated
-            # sample_actions() calls can reuse the same PRNG key and return
-            # identical samples for identical inputs unless callers pass a fresh
-            # seed explicitly.
             seed = self.state.rng
+
+        # Resolve task_id → lang_tokens/lang_masks via task_token_map
+        if lang_tokens is None and task is None and task_id is not None:
+            if self.task_token_map is not None and task_id in self.task_token_map:
+                entry = self.task_token_map[task_id]
+                lang_tokens = jnp.asarray(entry["lang_tokens"][None], dtype=jnp.int32)
+                lang_masks = jnp.asarray(entry["lang_masks"][None], dtype=jnp.bool_)
 
         images, img_masks, lang_tokens, lang_masks = _prepare_inference_inputs(
             images=images,
@@ -444,6 +471,9 @@ class SmolVLAAgent(flax.struct.PyTreeNode):
         tokenizer_name: Optional[str] = None,
         tokenizer_max_length: int = 48,
         pad_language_to: str = "longest",
+        # Task management: pure text mapping and pre-tokenized lookup table
+        task_map: Optional[dict] = None,
+        task_token_map: Optional[dict] = None,
     ):
         """Create a SmolVLAAgent.
 
@@ -538,6 +568,15 @@ class SmolVLAAgent(flax.struct.PyTreeNode):
         if train_expert_only:
             tx = _build_optimizer(
                 params,
+                train_expert_only=True,
+                freeze_vision_encoder=freeze_vision_encoder,
+                train_state_proj=train_state_proj,
+                **opt_kwargs,
+            )
+        elif freeze_vision_encoder or not train_state_proj:
+            tx = _build_optimizer(
+                params,
+                train_expert_only=False,
                 freeze_vision_encoder=freeze_vision_encoder,
                 train_state_proj=train_state_proj,
                 **opt_kwargs,
@@ -581,7 +620,12 @@ class SmolVLAAgent(flax.struct.PyTreeNode):
             pad_language_to=pad_language_to,
         )
 
-        return cls(state=state, config=config)
+        return cls(
+            state=state,
+            config=config,
+            task_map=task_map,
+            task_token_map=task_token_map,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -611,6 +655,7 @@ def _build_schedule(lr: float, warmup: int, decay_steps: int,
 def _build_optimizer(
     params,
     *,
+    train_expert_only: bool = True,
     freeze_vision_encoder: bool,
     train_state_proj: bool,
     lr: float,
@@ -625,28 +670,32 @@ def _build_optimizer(
     """AdamW with selective parameter freezing.
 
     Freezing logic (matches PyTorch SmolVLA ``set_requires_grad``):
-      - ``text_model`` and ``connector`` are always frozen when
-        ``train_expert_only=True`` (caller already checks this).
-      - ``vision_model`` is frozen only if ``freeze_vision_encoder=True``.
-      - ``state_proj`` is kept trainable if ``train_state_proj=True``.
+      - When ``train_expert_only=True``: the entire VLM (vision_model,
+        connector, text_model) is frozen.
+      - When ``train_expert_only=False``: only ``freeze_vision_encoder``
+        controls whether the vision encoder is frozen.
+      - ``state_proj`` is frozen when ``train_state_proj=False``.
       - Expert layers and all action/time projection heads are always trainable.
     """
     schedule = _build_schedule(lr, warmup, decay_steps, decay_lr)
 
-    always_frozen = (
-        "policy/vlm_with_expert/connector",
-        "policy/vlm_with_expert/text_model",
-    )
-    vision_prefix = "policy/vlm_with_expert/vision_model"
-    state_proj_prefix = "policy/state_proj"
+    frozen_prefixes = []
+    if train_expert_only:
+        frozen_prefixes.extend([
+            "modules_policy/vlm_with_expert/connector",
+            "modules_policy/vlm_with_expert/text_model",
+            "modules_policy/vlm_with_expert/vision_model",
+        ])
+    elif freeze_vision_encoder:
+        frozen_prefixes.append("modules_policy/vlm_with_expert/vision_model")
+
+    state_proj_prefix = "modules_policy/state_proj"
 
     def label_fn(params):
         flat = flatten_dict(params, sep="/")
         labels = {}
         for k in flat:
-            if any(k.startswith(p) for p in always_frozen):
-                labels[k] = "frozen"
-            elif k.startswith(vision_prefix) and freeze_vision_encoder:
+            if any(k.startswith(p) for p in frozen_prefixes):
                 labels[k] = "frozen"
             elif k.startswith(state_proj_prefix) and not train_state_proj:
                 labels[k] = "frozen"
@@ -682,7 +731,7 @@ def _merge_pretrained(init_params: dict, pretrained: dict, *, strict: bool = Tru
     shape_mismatches = []
 
     for k, v in flat_pre.items():
-        target_key = f"policy/vlm_with_expert/{k}"
+        target_key = f"modules_policy/vlm_with_expert/{k}"
         if target_key not in flat_init:
             missing_keys.append(target_key)
             continue

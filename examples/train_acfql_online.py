@@ -69,6 +69,7 @@ from chunk_manager import FIFOChunkManager, RecedingHorizonChunkManager
 FLAGS = flags.FLAGS
 
 flags.DEFINE_string("exp_name", None, "Name of experiment corresponding to folder.")
+flags.DEFINE_string("task", "default_task", "Task description string for this session.")
 flags.DEFINE_integer("seed", 42, "Random seed.")
 flags.DEFINE_boolean("learner", False, "Whether this is a learner.")
 flags.DEFINE_boolean("actor", False, "Whether this is an actor.")
@@ -122,7 +123,7 @@ def print_yellow(x):
 
 
 def actor(agent, data_store, intvn_data_store, env, sampling_rng, 
-          config, pipeline=None, chunk_manager=None):
+          config, pipeline=None, chunk_manager=None, task_id=0, task_map=None):
     """Actor loop for online data collection."""
     if pipeline is None:
         pipeline = DataPipeline()
@@ -270,6 +271,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng,
                 rewards=reward,
                 masks=1.0 - done,
                 dones=done,
+                task_id=task_id,
             )
             if 'grasp_penalty' in info:
                 transition['grasp_penalty'] = info['grasp_penalty']
@@ -310,6 +312,10 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng,
             with open(os.path.join(demo_buffer_path, f"transitions_{step}.pkl"), "wb") as f:
                 pkl.dump(demo_transitions, f)
                 demo_transitions = []
+            if task_map:
+                from serl_launcher.utils.task_token_utils import save_task_map as _save_tm
+                _save_tm(task_map, os.path.join(buffer_path, "task_map.json"))
+                _save_tm(task_map, os.path.join(demo_buffer_path, "task_map.json"))
 
         timer.tock("total")
 
@@ -576,35 +582,42 @@ def main(_):
             image_keys=config.image_keys,
         )
 
+        from serl_launcher.data.data_store import populate_data_store as _populate
+        from serl_launcher.utils.task_token_utils import (
+            collect_task_maps_from_demo_paths, resolve_task_id,
+        )
+
+        all_demo_sources = list(FLAGS.demo_path or [])
+        if FLAGS.checkpoint_path:
+            for sub in ("buffer", "demo_buffer"):
+                sub_dir = os.path.join(FLAGS.checkpoint_path, sub)
+                if os.path.isdir(sub_dir):
+                    all_demo_sources.append(sub_dir)
+        learner_task_map = collect_task_maps_from_demo_paths(all_demo_sources)
+        if FLAGS.task:
+            _, learner_task_map = resolve_task_id(FLAGS.task, learner_task_map)
+        if learner_task_map:
+            print_green(f"Learner task_map: {learner_task_map}")
+
         assert FLAGS.demo_path is not None, "Must provide --demo_path for learner"
-        for path in FLAGS.demo_path:
-            with open(path, "rb") as f:
-                transitions = pkl.load(f)
-                for transition in transitions:
-                    if 'infos' in transition and 'grasp_penalty' in transition['infos']:
-                        transition['grasp_penalty'] = transition['infos']['grasp_penalty']
-                    demo_buffer.insert(transition)
+        _populate(demo_buffer, list(FLAGS.demo_path), default_task_id=0)
         print_green(f"Demo buffer size: {len(demo_buffer)}")
         print_green(f"Online buffer size: {len(replay_buffer)}")
 
         if FLAGS.checkpoint_path is not None and os.path.exists(
             os.path.join(FLAGS.checkpoint_path, "buffer")
         ):
-            for file in glob.glob(os.path.join(FLAGS.checkpoint_path, "buffer/*.pkl")):
-                with open(file, "rb") as f:
-                    transitions = pkl.load(f)
-                    for transition in transitions:
-                        replay_buffer.insert(transition)
+            buffer_files = sorted(glob.glob(os.path.join(FLAGS.checkpoint_path, "buffer/*.pkl")))
+            if buffer_files:
+                _populate(replay_buffer, buffer_files, default_task_id=0)
             print_green(f"Loaded buffer data. Replay buffer size: {len(replay_buffer)}")
 
         if FLAGS.checkpoint_path is not None and os.path.exists(
             os.path.join(FLAGS.checkpoint_path, "demo_buffer")
         ):
-            for file in glob.glob(os.path.join(FLAGS.checkpoint_path, "demo_buffer/*.pkl")):
-                with open(file, "rb") as f:
-                    transitions = pkl.load(f)
-                    for transition in transitions:
-                        demo_buffer.insert(transition)
+            demo_files = sorted(glob.glob(os.path.join(FLAGS.checkpoint_path, "demo_buffer/*.pkl")))
+            if demo_files:
+                _populate(demo_buffer, demo_files, default_task_id=0)
             print_green(f"Loaded demo buffer. Demo buffer size: {len(demo_buffer)}")
 
         print_green("Starting ACFQL online learner loop")
@@ -623,6 +636,26 @@ def main(_):
         data_store = QueuedDataStore(50000)
         intvn_data_store = QueuedDataStore(50000)
 
+        from serl_launcher.utils.task_token_utils import (
+            collect_task_maps_from_demo_paths, resolve_task_id,
+        )
+        existing_task_map = {}
+        if FLAGS.demo_path:
+            existing_task_map = collect_task_maps_from_demo_paths(list(FLAGS.demo_path))
+        if FLAGS.checkpoint_path:
+            for sub in ("buffer", "demo_buffer"):
+                sub_dir = os.path.join(FLAGS.checkpoint_path, sub)
+                if os.path.isdir(sub_dir):
+                    more = collect_task_maps_from_demo_paths([sub_dir])
+                    for tid, tstr in more.items():
+                        if tstr not in existing_task_map.values():
+                            existing_task_map[max(existing_task_map.keys(), default=-1) + 1] = tstr
+        current_task_id, existing_task_map = resolve_task_id(FLAGS.task, existing_task_map)
+        print_green(
+            f"Task: '{FLAGS.task}' → task_id={current_task_id}  "
+            f"(task_map: {existing_task_map})"
+        )
+
         print_green(f"Starting ACFQL online actor loop (chunk_size={chunk_size})")
         actor(
             agent,
@@ -633,6 +666,8 @@ def main(_):
             config=config,
             pipeline=pipeline,
             chunk_manager=chunk_manager,
+            task_id=current_task_id,
+            task_map=existing_task_map,
         )
 
     else:

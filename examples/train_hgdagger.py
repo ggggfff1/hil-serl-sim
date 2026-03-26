@@ -43,6 +43,7 @@ from chunk_manager import FIFOChunkManager, RecedingHorizonChunkManager
 FLAGS = flags.FLAGS
 
 flags.DEFINE_string("exp_name", None, "Name of experiment corresponding to folder.")
+flags.DEFINE_string("task", "default_task", "Task description string for this session.")
 flags.DEFINE_integer("seed", 42, "Random seed.")
 flags.DEFINE_boolean("learner", False, "Whether this is a learner.")
 flags.DEFINE_boolean("actor", False, "Whether this is an actor.")
@@ -148,7 +149,8 @@ def on_press(key):
 ##############################################################################
 
 
-def actor(agent, data_store, env, sampling_rng, pipeline=None, chunk_manager=None, policy_type="bc"):
+def actor(agent, data_store, env, sampling_rng, pipeline=None, chunk_manager=None,
+          policy_type="bc", task_id=0, task_map=None):
     """
     This is the actor loop, which runs when "--actor" is set to True.
     Supports standard BC, action chunking, and flow matching policies.
@@ -334,6 +336,7 @@ def actor(agent, data_store, env, sampling_rng, pipeline=None, chunk_manager=Non
                 rewards=reward,
                 masks=1.0 - done,
                 dones=done,
+                task_id=task_id,
             )
             if already_intervened:
                 data_store.insert(transition)
@@ -357,13 +360,15 @@ def actor(agent, data_store, env, sampling_rng, pipeline=None, chunk_manager=Non
                     chunk_manager.reset()
 
         if step > 0 and config.buffer_period > 0 and step % config.buffer_period == 0:
-            # dump to pickle file
             demo_buffer_path = os.path.join(FLAGS.checkpoint_path, "demo_buffer")
             if not os.path.exists(demo_buffer_path):
                 os.makedirs(demo_buffer_path)
             with open(os.path.join(demo_buffer_path, f"transitions_{step}.pkl"), "wb") as f:
                 pkl.dump(demo_transitions, f)
                 demo_transitions = []
+            if task_map:
+                from serl_launcher.utils.task_token_utils import save_task_map as _save_tm
+                _save_tm(task_map, os.path.join(demo_buffer_path, "task_map.json"))
 
         timer.tock("total")
 
@@ -679,21 +684,29 @@ def main(_):
 
         assert FLAGS.demo_path is not None or FLAGS.demo_buffer_path is not None
 
+        from serl_launcher.data.data_store import populate_data_store as _populate
+        from serl_launcher.utils.task_token_utils import (
+            collect_task_maps_from_demo_paths, resolve_task_id,
+        )
+
+        all_demo_sources = list(FLAGS.demo_path or [])
         if FLAGS.demo_buffer_path:
-            for file in glob.glob(os.path.join(FLAGS.demo_buffer_path, "*.pkl")):
-                with open(file, "rb") as f:
-                    transitions = pkl.load(f)
-                    for transition in transitions:
-                        demo_buffer.insert(transition)
-            print_green(
-                f"Loaded previous demo buffer data. Demo buffer size: {len(demo_buffer)}"
-            )
+            all_demo_sources.append(FLAGS.demo_buffer_path)
+        learner_task_map = collect_task_maps_from_demo_paths(all_demo_sources)
+        if FLAGS.task:
+            _, learner_task_map = resolve_task_id(FLAGS.task, learner_task_map)
+        if learner_task_map:
+            print_green(f"Learner task_map: {learner_task_map}")
+
+        if FLAGS.demo_buffer_path:
+            buffer_files = sorted(glob.glob(os.path.join(FLAGS.demo_buffer_path, "*.pkl")))
+            if buffer_files:
+                _populate(demo_buffer, buffer_files, default_task_id=0)
+                print_green(
+                    f"Loaded previous demo buffer data. Demo buffer size: {len(demo_buffer)}"
+                )
         if FLAGS.demo_path:
-            for path in FLAGS.demo_path:
-                with open(path, "rb") as f:
-                    transitions = pkl.load(f)
-                    for transition in transitions:
-                        demo_buffer.insert(transition)
+            _populate(demo_buffer, list(FLAGS.demo_path), default_task_id=0)
         print(f"demo buffer size: {len(demo_buffer)}")
         
         # learner loop
@@ -711,7 +724,22 @@ def main(_):
     elif FLAGS.actor:
         sampling_rng = jax.device_put(sampling_rng, sharding.replicate())
         data_store = QueuedDataStore(50000)  # the queue size on the actor
-        
+
+        from serl_launcher.utils.task_token_utils import (
+            collect_task_maps_from_demo_paths, resolve_task_id, save_task_map,
+        )
+        existing_task_map = {}
+        all_demo_sources = list(FLAGS.demo_path or [])
+        if FLAGS.demo_buffer_path:
+            all_demo_sources.append(FLAGS.demo_buffer_path)
+        if all_demo_sources:
+            existing_task_map = collect_task_maps_from_demo_paths(all_demo_sources)
+        current_task_id, existing_task_map = resolve_task_id(FLAGS.task, existing_task_map)
+        print_green(
+            f"Task: '{FLAGS.task}' → task_id={current_task_id}  "
+            f"(task_map: {existing_task_map})"
+        )
+
         print_green(f"starting actor loop ({policy_type}" + (f", chunk_size={chunk_size})" if use_chunking else ")"))
         actor(
             agent, 
@@ -721,6 +749,8 @@ def main(_):
             pipeline=pipeline,
             chunk_manager=chunk_manager,
             policy_type=policy_type,
+            task_id=current_task_id,
+            task_map=existing_task_map,
         )
 
     else:

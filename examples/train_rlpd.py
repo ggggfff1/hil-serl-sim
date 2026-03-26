@@ -51,6 +51,7 @@ from data_pipeline import DataPipeline, ActionNormalizer
 FLAGS = flags.FLAGS
 
 flags.DEFINE_string("exp_name", None, "Name of experiment corresponding to folder.")
+flags.DEFINE_string("task", "default_task", "Task description string for this session.")
 flags.DEFINE_integer("seed", 42, "Random seed.")
 flags.DEFINE_boolean("learner", False, "Whether this is a learner.")
 flags.DEFINE_boolean("actor", False, "Whether this is an actor.")
@@ -78,7 +79,8 @@ def print_green(x):
 ##############################################################################
 
 
-def actor(agent, data_store, intvn_data_store, env, sampling_rng, pipeline=None):
+def actor(agent, data_store, intvn_data_store, env, sampling_rng, pipeline=None,
+          task_id=0, task_map=None):
     """
     This is the actor loop, which runs when "--actor" is set to True.
     """
@@ -208,9 +210,10 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, pipeline=None)
                 rewards=reward,
                 masks=1.0 - done,
                 dones=done,
+                task_id=task_id,
             )
             if 'grasp_penalty' in info:
-                transition['grasp_penalty']= info['grasp_penalty']
+                transition['grasp_penalty'] = info['grasp_penalty']
             data_store.insert(transition)
             transitions.append(copy.deepcopy(transition))
             if already_intervened:
@@ -232,7 +235,6 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, pipeline=None)
                 obs, _ = env.reset()
 
         if step > 0 and config.buffer_period > 0 and step % config.buffer_period == 0:
-            # dump to pickle file
             buffer_path = os.path.join(FLAGS.checkpoint_path, "buffer")
             demo_buffer_path = os.path.join(FLAGS.checkpoint_path, "demo_buffer")
             if not os.path.exists(buffer_path):
@@ -247,6 +249,10 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, pipeline=None)
             ) as f:
                 pkl.dump(demo_transitions, f)
                 demo_transitions = []
+            if task_map:
+                from serl_launcher.utils.task_token_utils import save_task_map as _save_tm
+                _save_tm(task_map, os.path.join(buffer_path, "task_map.json"))
+                _save_tm(task_map, os.path.join(demo_buffer_path, "task_map.json"))
 
         timer.tock("total")
 
@@ -537,28 +543,34 @@ def main(_):
             include_grasp_penalty=include_grasp_penalty,
         )
 
+        from serl_launcher.data.data_store import populate_data_store as _populate
+        from serl_launcher.utils.task_token_utils import (
+            collect_task_maps_from_demo_paths, resolve_task_id,
+        )
+
+        all_demo_sources = list(FLAGS.demo_path or [])
+        if FLAGS.checkpoint_path:
+            for sub in ("buffer", "demo_buffer"):
+                sub_dir = os.path.join(FLAGS.checkpoint_path, sub)
+                if os.path.isdir(sub_dir):
+                    all_demo_sources.append(sub_dir)
+        learner_task_map = collect_task_maps_from_demo_paths(all_demo_sources)
+        if FLAGS.task:
+            _, learner_task_map = resolve_task_id(FLAGS.task, learner_task_map)
+        if learner_task_map:
+            print_green(f"Learner task_map: {learner_task_map}")
+
         assert FLAGS.demo_path is not None
-        for path in FLAGS.demo_path:
-            with open(path, "rb") as f:
-                transitions = pkl.load(f)
-                for transition in transitions:
-                    if 'infos' in transition and 'grasp_penalty' in transition['infos']:
-                        transition['grasp_penalty'] = transition['infos']['grasp_penalty']                    
-                    # ly debug
-                    # transition['grasp_penalty'] = 0.0
-                    
-                    demo_buffer.insert(transition)
+        _populate(demo_buffer, list(FLAGS.demo_path), default_task_id=0)
         print_green(f"demo buffer size: {len(demo_buffer)}")
         print_green(f"online buffer size: {len(replay_buffer)}")
 
         if FLAGS.checkpoint_path is not None and os.path.exists(
             os.path.join(FLAGS.checkpoint_path, "buffer")
         ):
-            for file in glob.glob(os.path.join(FLAGS.checkpoint_path, "buffer/*.pkl")):
-                with open(file, "rb") as f:
-                    transitions = pkl.load(f)
-                    for transition in transitions:
-                        replay_buffer.insert(transition)
+            buffer_files = sorted(glob.glob(os.path.join(FLAGS.checkpoint_path, "buffer/*.pkl")))
+            if buffer_files:
+                _populate(replay_buffer, buffer_files, default_task_id=0)
             print_green(
                 f"Loaded previous buffer data. Replay buffer size: {len(replay_buffer)}"
             )
@@ -566,13 +578,9 @@ def main(_):
         if FLAGS.checkpoint_path is not None and os.path.exists(
             os.path.join(FLAGS.checkpoint_path, "demo_buffer")
         ):
-            for file in glob.glob(
-                os.path.join(FLAGS.checkpoint_path, "demo_buffer/*.pkl")
-            ):
-                with open(file, "rb") as f:
-                    transitions = pkl.load(f)
-                    for transition in transitions:
-                        demo_buffer.insert(transition)
+            demo_files = sorted(glob.glob(os.path.join(FLAGS.checkpoint_path, "demo_buffer/*.pkl")))
+            if demo_files:
+                _populate(demo_buffer, demo_files, default_task_id=0)
             print_green(
                 f"Loaded previous demo buffer data. Demo buffer size: {len(demo_buffer)}"
             )
@@ -593,7 +601,26 @@ def main(_):
         data_store = QueuedDataStore(50000)  # the queue size on the actor
         intvn_data_store = QueuedDataStore(50000)
 
-        # actor loop
+        from serl_launcher.utils.task_token_utils import (
+            collect_task_maps_from_demo_paths, resolve_task_id,
+        )
+        existing_task_map = {}
+        if FLAGS.demo_path:
+            existing_task_map = collect_task_maps_from_demo_paths(list(FLAGS.demo_path))
+        if FLAGS.checkpoint_path:
+            for sub in ("buffer", "demo_buffer"):
+                sub_dir = os.path.join(FLAGS.checkpoint_path, sub)
+                if os.path.isdir(sub_dir):
+                    more = collect_task_maps_from_demo_paths([sub_dir])
+                    for tid, tstr in more.items():
+                        if tstr not in existing_task_map.values():
+                            existing_task_map[max(existing_task_map.keys(), default=-1) + 1] = tstr
+        current_task_id, existing_task_map = resolve_task_id(FLAGS.task, existing_task_map)
+        print_green(
+            f"Task: '{FLAGS.task}' → task_id={current_task_id}  "
+            f"(task_map: {existing_task_map})"
+        )
+
         print_green("starting actor loop")
         actor(
             agent,
@@ -602,6 +629,8 @@ def main(_):
             env,
             sampling_rng,
             pipeline=pipeline,
+            task_id=current_task_id,
+            task_map=existing_task_map,
         )
 
     else:

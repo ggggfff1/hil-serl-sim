@@ -17,9 +17,14 @@ import time
 
 from experiments.mappings import CONFIG_MAPPING
 
+from serl_launcher.utils.demo_utils import save_demo_dataset, build_metadata
+from serl_launcher.utils.task_token_utils import save_task_map
+from serl_launcher.utils.dataset_info import create_dataset_info, save_dataset_info
+
 FLAGS = flags.FLAGS
 flags.DEFINE_string("exp_name", None, "Name of experiment corresponding to folder.")
 flags.DEFINE_integer("successes_needed", 1, "Number of successful demos to collect.")
+flags.DEFINE_string("task", "default_task", "Task description string for this collection session.")
 
 def main(_):
     assert FLAGS.exp_name in CONFIG_MAPPING, 'Experiment folder not found.'
@@ -72,7 +77,7 @@ def main(_):
                     rewards=rew,
                     masks=1.0 - done,
                     dones=done,
-                    infos=info,
+                    task_id=0,
                 )
             )
             trajectory.append(transition)
@@ -103,14 +108,29 @@ def main(_):
             obs, info = env.reset()
             
     pbar.close()
-    
-    if not os.path.exists("./demo_data"):
-        os.makedirs("./demo_data")
+
     uuid = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    file_name = f"./demo_data/{FLAGS.exp_name}_{success_needed}_demos_{uuid}.pkl"
-    with open(file_name, "wb") as f:
-        pkl.dump(transitions, f)
-        print(f"\n保存 {success_needed} 条演示数据到 {file_name}")
+    output_dir = f"./demo_data/{FLAGS.exp_name}_{uuid}"
+
+    task_map = {0: FLAGS.task}
+    metadata = build_metadata(
+        task=FLAGS.task,
+        task_id=0,
+        exp_name=FLAGS.exp_name,
+        total_episodes=success_needed,
+        total_transitions=len(transitions),
+    )
+    ds_info = create_dataset_info(
+        env=env, config=config, task=FLAGS.task,
+        total_episodes=success_needed,
+        total_transitions=len(transitions),
+    )
+
+    save_demo_dataset(
+        transitions, output_dir,
+        metadata=metadata, task_map=task_map, info=ds_info,
+    )
+    print(f"\n保存 {success_needed} 条演示数据到 {output_dir}/")
 
 if __name__ == "__main__":
     app.run(main)

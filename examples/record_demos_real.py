@@ -16,10 +16,14 @@ from absl import app, flags
 import time
 
 from experiments.mappings import CONFIG_MAPPING
+from serl_launcher.utils.demo_utils import save_demo_dataset, build_metadata
+from serl_launcher.utils.task_token_utils import save_task_map
+from serl_launcher.utils.dataset_info import create_dataset_info, save_dataset_info
 
 FLAGS = flags.FLAGS
 flags.DEFINE_string("exp_name", None, "Name of experiment corresponding to folder.")
 flags.DEFINE_integer("successes_needed", 20, "Number of successful demos to collect.")
+flags.DEFINE_string("task", "default_task", "Task description string for this collection session.")
 
 def main(_):
     assert FLAGS.exp_name in CONFIG_MAPPING, 'Experiment folder not found.'
@@ -62,7 +66,7 @@ def main(_):
                 rewards=rew,
                 masks=1.0 - done,
                 dones=done,
-                infos=info,
+                task_id=0,
             )
         )
         trajectory.append(transition)
@@ -93,23 +97,41 @@ def main(_):
             obs, info = env.reset()
             
     pbar.close()
-    
-    if not os.path.exists("./demo_data"):
-        os.makedirs("./demo_data")
+
     uuid = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    
+    task_map = {0: FLAGS.task}
+
     # 保存成功轨迹
-    success_file = f"./demo_data/{FLAGS.exp_name}_{success_needed}_success_{uuid}.pkl"
-    with open(success_file, "wb") as f:
-        pkl.dump(success_transitions, f)
-    print(f"\n保存 {success_count} 条成功演示到 {success_file}")
-    
+    success_dir = f"./demo_data/{FLAGS.exp_name}_success_{uuid}"
+    success_meta = build_metadata(
+        task=FLAGS.task, exp_name=FLAGS.exp_name,
+        total_episodes=success_count,
+        total_transitions=len(success_transitions),
+    )
+    ds_info = create_dataset_info(
+        env=env, config=config, task=FLAGS.task,
+        total_episodes=success_count,
+        total_transitions=len(success_transitions),
+    )
+    save_demo_dataset(
+        success_transitions, success_dir,
+        metadata=success_meta, task_map=task_map, info=ds_info,
+    )
+    print(f"\n保存 {success_count} 条成功演示到 {success_dir}/")
+
     # 保存失败轨迹（失败经验池）
     if failure_transitions:
-        failure_file = f"./demo_data/{FLAGS.exp_name}_{len(failure_transitions)}_failure_{uuid}.pkl"
-        with open(failure_file, "wb") as f:
-            pkl.dump(failure_transitions, f)
-        print(f"保存 {fail_count} 条失败轨迹到 {failure_file}")
+        failure_dir = f"./demo_data/{FLAGS.exp_name}_failure_{uuid}"
+        failure_meta = build_metadata(
+            task=FLAGS.task, exp_name=FLAGS.exp_name,
+            total_episodes=fail_count,
+            total_transitions=len(failure_transitions),
+        )
+        save_demo_dataset(
+            failure_transitions, failure_dir,
+            metadata=failure_meta, task_map=task_map,
+        )
+        print(f"保存 {fail_count} 条失败轨迹到 {failure_dir}/")
 
 if __name__ == "__main__":
     app.run(main)
