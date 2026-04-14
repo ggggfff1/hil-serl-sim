@@ -268,15 +268,48 @@ class VLAFlowMatching(nn.Module):
 
         return suffix_embs, suffix_pad_masks, suffix_att_masks
 
-    # ----- Forward (dispatches training vs inference) -----
+    # ----- Image embedding extraction (for RLT) -----
+
+    def extract_image_embeddings(
+        self,
+        images: Sequence[jnp.ndarray],
+        img_masks: Sequence[jnp.ndarray] = None,
+        deterministic: bool = True,
+    ) -> jnp.ndarray:
+        """Extract raw image embeddings from the VLM vision encoder.
+
+        Returns per-camera embeddings concatenated along the token axis.
+        Unlike ``embed_prefix``, this does **not** multiply by sqrt(D)
+        and does **not** include language or state tokens — giving the
+        raw representation needed by the RLT encoder-decoder.
+
+        Args:
+            images: list of (B, H, W, C) float arrays, one per camera.
+            img_masks: optional list of (B,) bool masks. If None, all cameras
+                are assumed present.
+
+        Returns:
+            (B, N_total, D) float32 image embeddings.
+        """
+        all_embs = []
+        for i, img in enumerate(images):
+            emb = self.vlm_with_expert.embed_image(
+                img, deterministic=deterministic)  # (B, N_cam, D)
+            if img_masks is not None:
+                mask = img_masks[i]
+                emb = emb * mask[:, None, None].astype(jnp.float32)
+            all_embs.append(emb)
+        return jnp.concatenate(all_embs, axis=1)
+
+    # ----- Forward (dispatches training vs inference vs embed_image) -----
 
     def __call__(
         self,
         images: Sequence[jnp.ndarray],
-        img_masks: Sequence[jnp.ndarray],
-        lang_tokens: jnp.ndarray,
-        lang_masks: jnp.ndarray,
-        state: jnp.ndarray,
+        img_masks: Sequence[jnp.ndarray] = None,
+        lang_tokens: jnp.ndarray = None,
+        lang_masks: jnp.ndarray = None,
+        state: jnp.ndarray = None,
         # Training-only args (ignored when mode="sample"):
         actions: Optional[jnp.ndarray] = None,
         noise: Optional[jnp.ndarray] = None,
@@ -292,7 +325,11 @@ class VLAFlowMatching(nn.Module):
 
         ``mode="train"``: compute per-element MSE losses.
         ``mode="sample"``: run Euler ODE inference and return actions.
+        ``mode="embed_image"``: extract raw image embeddings for RLT.
         """
+        if mode == "embed_image":
+            return self.extract_image_embeddings(
+                images, img_masks, deterministic=deterministic)
         if mode == "sample":
             return self.sample_actions(
                 images, img_masks, lang_tokens, lang_masks,

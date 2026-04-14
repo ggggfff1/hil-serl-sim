@@ -119,21 +119,33 @@ class BaseChunkManager(ABC):
     ) -> np.ndarray:
         """Request a new action chunk from the agent.
         
+        Tries ``agent.sample_actions_from_obs`` first (used by RLTAgent and
+        other agents whose ``sample_actions`` operates on pre-processed
+        inputs).  Falls back to ``agent.sample_actions`` for agents that
+        accept raw observations directly.
+        
         Args:
             agent: The BC agent.
             observations: Current observation.
             rng: Random key for sampling.
-            **agent_kwargs: Additional arguments for agent.sample_actions().
+            **agent_kwargs: Additional arguments for the sampling method.
             
         Returns:
             Action chunk of shape (chunk_size, action_dim).
         """
         start_time=time.time()
-        actions = agent.sample_actions(
-            observations=observations,
-            seed=rng,
-            **agent_kwargs
-        )
+        if hasattr(agent, 'sample_actions_from_obs'):
+            actions = agent.sample_actions_from_obs(
+                observations,
+                seed=rng,
+                **agent_kwargs
+            )
+        else:
+            actions = agent.sample_actions(
+                observations=observations,
+                seed=rng,
+                **agent_kwargs
+            )
         print(f"chunk_sample_time={time.time()-start_time}")
         actions = jax.device_get(actions)
         print(f"device_get(actions)_time={time.time()-start_time}")
@@ -167,13 +179,13 @@ class FIFOChunkManager(BaseChunkManager):
         if self.is_empty:
             start_time=time.time()
             chunk = self._request_chunk(agent, observations, rng, **agent_kwargs)
-            print(chunk.shape)
-            print(f"get_chunk_time: {time.time()-start_time}")
+            #print(chunk.shape)
+            #print(f"get_chunk_time: {time.time()-start_time}")
             # Select only exec_chunk_size actions to execute
             exec_actions = self._select_exec_actions(chunk)
             for action in exec_actions:
                 self._queue.append(action)
-            print(f"get_all_time: {time.time() - start_time}")
+            #print(f"get_all_time: {time.time() - start_time}")
         
         return self._queue.popleft()
 

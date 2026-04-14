@@ -334,6 +334,41 @@ class SmolVLAAgent(flax.struct.PyTreeNode):
             loss_fn, pmap_axis=pmap_axis, has_aux=True)
         return self.replace(state=new_state), info
 
+    # ── Image embedding extraction (for RLT) ─────────────────────────────
+
+    def extract_image_embeddings(
+        self,
+        images,
+        img_masks=None,
+    ) -> jnp.ndarray:
+        """Extract raw image embeddings from the frozen VLM vision encoder.
+
+        Useful for RL Token encoder-decoder training where only the image
+        embeddings are needed, without language or state tokens.
+
+        Images should already be in [0, 1] float32 (e.g. from
+        ``_prepare_images_from_batch``).  This method normalises them to
+        [-1, 1] using pure JAX ops (no numpy value inspection) so that
+        it works both inside and outside ``jax.jit``.
+
+        Args:
+            images: list of (B, H, W, C) or single (B, H, W, C), float32
+                in [0, 1] or [-1, 1].
+            img_masks: list of (B,) bool or None (all cameras assumed present).
+
+        Returns:
+            (B, N_total, D) float32 image embeddings.
+        """
+        image_list = list(images) if isinstance(images, (list, tuple)) else [images]
+        processed = [img * 2.0 - 1.0 for img in image_list]
+        return self.state.apply_fn(
+            {"params": self.state.params},
+            processed,
+            img_masks,
+            mode="embed_image",
+            name="policy",
+        )
+
     # ── Inference ──────────────────────────────────────────────────────────
 
     def sample_actions(
