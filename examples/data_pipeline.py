@@ -72,6 +72,10 @@ class Transform(ABC):
     def inverse_action_jax(self, action: jnp.ndarray) -> jnp.ndarray:
         return jnp.asarray(self.inverse_action(np.asarray(action)))
 
+    def forward_reward_jax(self, reward: jnp.ndarray) -> jnp.ndarray:
+        """Batched reward transform.  Default is identity."""
+        return reward
+
     # --- spaces ---
 
     def transform_action_space(self, space: gym.Space) -> gym.Space:
@@ -123,6 +127,20 @@ class ActionNormalizer(Transform):
             high=np.ones_like(space.high),
             dtype=np.float32,
         )
+
+
+class RewardBias(Transform):
+    """Add a constant bias to rewards: r' = r + bias.
+
+    Useful for shifting sparse {0, 1} rewards to {-1, 0}.
+    """
+
+    def __init__(self, bias: float = -1.0):
+        self.bias = bias
+        self._jbias = jnp.asarray(bias, dtype=jnp.float32)
+
+    def forward_reward_jax(self, reward):
+        return reward + self._jbias
 
 
 class StateNormalizer(Transform):
@@ -237,6 +255,13 @@ class DataPipeline:
             for t in self.transforms:
                 flat = t.forward_action_jax(flat)
             mutable["action_chunks"] = flat.reshape(orig_shape)
+
+        # --- rewards ---
+        if "rewards" in mutable:
+            rewards = mutable["rewards"]
+            for t in self.transforms:
+                rewards = t.forward_reward_jax(rewards)
+            mutable["rewards"] = rewards
 
         return frozen_dict.freeze(mutable)
 

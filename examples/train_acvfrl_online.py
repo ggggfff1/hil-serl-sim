@@ -63,7 +63,7 @@ from serl_launcher.utils.train_utils import load_resnet10_params, load_resnet18_
 from serl_launcher.data.data_store import MemoryEfficientReplayBufferDataStore
 
 from experiments.mappings import CONFIG_MAPPING
-from data_pipeline import DataPipeline, ActionNormalizer
+from data_pipeline import DataPipeline, ActionNormalizer, RewardBias
 from chunk_manager import FIFOChunkManager, RecedingHorizonChunkManager
 
 FLAGS = flags.FLAGS
@@ -108,6 +108,7 @@ flags.DEFINE_integer("policy_delay", 2, "Update actor every N learner steps.")
 flags.DEFINE_string("pretrain_checkpoint_path", None,
     "Path to pretrained ACVFRL offline checkpoint.")
 
+flags.DEFINE_float("reward_bias", 0.0, "Constant added to rewards (e.g. -1.0 for sparse {0,1} -> {-1,0}).")
 flags.DEFINE_boolean("debug", False, "Debug mode (disables wandb logging).")
 
 devices = jax.local_devices()
@@ -480,6 +481,10 @@ def main(_):
             print_green(
                 f"Auto-added ActionNormalizer: [{al.min():.2f}..{ah.max():.2f}] -> [-1, 1]"
             )
+
+    if FLAGS.reward_bias != 0.0:
+        pipeline.add(RewardBias(FLAGS.reward_bias))
+        print_green(f"Added RewardBias({FLAGS.reward_bias}): reward' = reward + ({FLAGS.reward_bias})")
 
     norm_action_space = pipeline.get_action_space(env.action_space)
     norm_obs_space = pipeline.get_obs_space(env.observation_space)
