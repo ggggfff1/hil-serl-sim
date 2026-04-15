@@ -12,6 +12,7 @@ from serl_launcher.agents.continuous.bc import BCAgent
 from serl_launcher.agents.continuous.bc_chunk import BCChunkAgent
 from serl_launcher.agents.continuous.flow_matching import FlowMatchingAgent
 from serl_launcher.agents.continuous.acfql import ACFQLAgent
+from serl_launcher.agents.continuous.acvfrl import ACVFRLAgent
 from serl_launcher.agents.continuous.sac import SACAgent
 from serl_launcher.agents.continuous.sac_hybrid_single import SACAgentHybridSingleArm
 from serl_launcher.agents.continuous.sac_hybrid_dual import SACAgentHybridDualArm
@@ -276,6 +277,73 @@ def make_acfql_agent(
         actor_type=actor_type,
         do_mask_loss_for_padding=do_mask_loss_for_padding,
         learning_rate=learning_rate,
+        weight_decay=weight_decay,
+        backbone_lr_scale=backbone_lr_scale,
+        augmentation_function=make_batch_augmentation_func(image_keys),
+    )
+
+
+def make_acvfrl_agent(
+    seed,
+    sample_obs,
+    sample_action,
+    horizon: int = 16,
+    image_keys=("image",),
+    encoder_type="resnet10-spatial-softmax",
+    # Velocity network selection
+    velocity_net_type="unet",
+    down_dims=(256, 512, 1024),
+    kernel_size=5,
+    n_groups=8,
+    time_embed_dim=256,
+    mlp_hidden_dims=(512, 512, 512, 512),
+    # Critic settings
+    critic_hidden_dims=(512, 512, 512),
+    num_qs=2,
+    # Training settings
+    discount=0.99,
+    tau=0.005,
+    bc_coeff=1000.0,
+    q_v_guidance_coeff=1.0,
+    normalize_q_loss=False,
+    q_agg="mean",
+    flow_steps=10,
+    policy_noise=0.0,
+    noise_clip=0.0,
+    # Optimizer settings
+    learning_rate=3e-4,
+    actor_lr=3e-4,
+    weight_decay=1e-4,
+    backbone_lr_scale=0.1,
+):
+    """Create an ACVFRL (Action Chunking Velocity-Field RL) agent."""
+    return ACVFRLAgent.create(
+        jax.random.PRNGKey(seed),
+        sample_obs,
+        sample_action,
+        horizon=horizon,
+        encoder_type=encoder_type,
+        image_keys=image_keys,
+        use_proprio=True,
+        velocity_net_type=velocity_net_type,
+        down_dims=down_dims,
+        kernel_size=kernel_size,
+        n_groups=n_groups,
+        time_embed_dim=time_embed_dim,
+        mlp_hidden_dims=mlp_hidden_dims,
+        critic_hidden_dims=critic_hidden_dims,
+        num_qs=num_qs,
+        discount=discount,
+        tau=tau,
+        bc_coeff=bc_coeff,
+        q_v_guidance_coeff=q_v_guidance_coeff,
+        normalize_q_loss=normalize_q_loss,
+        q_agg=q_agg,
+        flow_steps=flow_steps,
+        policy_noise=policy_noise,
+        noise_clip=noise_clip,
+        learning_rate=learning_rate,
+        actor_lr=actor_lr,
         weight_decay=weight_decay,
         backbone_lr_scale=backbone_lr_scale,
         augmentation_function=make_batch_augmentation_func(image_keys),
