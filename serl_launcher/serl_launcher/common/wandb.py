@@ -1,5 +1,5 @@
 import datetime
-import tempfile
+import os
 from copy import copy
 from socket import gethostname
 
@@ -55,7 +55,8 @@ class WandBLogger(object):
         print(self.config)
 
         if wandb_output_dir is None:
-            wandb_output_dir = tempfile.mkdtemp()
+            # Keep logs local and discoverable by default.
+            wandb_output_dir = os.environ.get("WANDB_DIR", os.getcwd())
 
         self._variant = copy(variant)
 
@@ -65,7 +66,9 @@ class WandBLogger(object):
         if debug:
             mode = "disabled"
         else:
-            mode = "online"
+            mode = os.environ.get("WANDB_MODE", "online").lower()
+            if mode not in {"online", "offline", "disabled"}:
+                mode = "online"
 
         self.run = wandb.init(
             config=self._variant,

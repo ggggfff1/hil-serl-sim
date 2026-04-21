@@ -255,3 +255,65 @@ def load_resnet10_params(agent, image_keys=("image",), public=True):
     new_params = unflatten_dict(flat)
     agent = agent.replace(state=agent.state.replace(params=new_params))
     return agent
+
+
+def load_mobilenetv2_params(agent, image_keys=("image",)):
+    """Load ImageNet pretrained MobileNetV2 weights into an agent's backbone.
+
+    Run examples/convert_mobilenetv2_imagenet.py once to generate
+    ~/.serl/mobilenetv2_params.pkl.
+
+    The pkl is a flat dict of conv kernels and GroupNorm scale/bias
+    (same format as the ResNet pkl files).
+    """
+    from flax.traverse_util import flatten_dict, unflatten_dict
+
+    file_path = os.path.expanduser("~/.serl/mobilenetv2_params.pkl")
+    if not os.path.exists(file_path):
+        raise FileNotFoundError(
+            f"MobileNetV2 pretrained weights not found at '{file_path}'.\n"
+            "Run: python examples/convert_mobilenetv2_imagenet.py"
+        )
+
+    with open(file_path, "rb") as f:
+        encoder_params = pkl.load(f)
+
+    total = sum(
+        np.array(v).size for v in jax.tree_util.tree_leaves(encoder_params)
+    )
+    print(f"Loaded {total / 1e6:.3f}M parameters from MobileNetV2 pretrained on ImageNet-1K")
+
+    new_params = agent.state.params
+    flat = flatten_dict(new_params)
+
+    for image_key in image_keys:
+        # MobileNetV2 backbone param paths contain "stem/Conv_0/kernel"
+        prefix = None
+        for path in flat:
+            if len(path) >= 3 and path[-3:] == ("stem", "Conv_0", "kernel") and any(
+                image_key in part for part in path
+            ):
+                prefix = path[:-3]
+                break
+
+        if prefix is None:
+            print(f"WARNING: could not find MobileNetV2 backbone params for image_key='{image_key}'")
+            print("Available paths with 'stem':")
+            for p in flat:
+                if "stem" in p:
+                    print("  ", "/".join(p))
+            continue
+
+        replaced = 0
+        flat_enc = flatten_dict(encoder_params)
+        for suffix, val in flat_enc.items():
+            full_path = prefix + suffix
+            if full_path in flat:
+                flat[full_path] = np.array(val)
+                replaced += 1
+
+        print(f"replaced {replaced} param arrays in backbone_{image_key}")
+
+    new_params = unflatten_dict(flat)
+    agent = agent.replace(state=agent.state.replace(params=new_params))
+    return agent

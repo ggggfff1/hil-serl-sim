@@ -486,6 +486,17 @@ class FlowMatchingAgent(flax.struct.PyTreeNode):
                 )
                 for image_key in image_keys
             }
+        elif encoder_type == "mobilenetv2-spatial-softmax":
+            from serl_launcher.vision.mobilenet_v2 import MobileNetV2Encoder
+            image_encoders = {
+                image_key: FMRgbEncoder(
+                    backbone=MobileNetV2Encoder(
+                        name=f"backbone_{image_key}",
+                    ),
+                    num_keypoints=32,
+                )
+                for image_key in image_keys
+            }
         else:
             raise NotImplementedError(f"Unknown encoder type: {encoder_type}")
 

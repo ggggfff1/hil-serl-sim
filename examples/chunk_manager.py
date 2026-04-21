@@ -39,20 +39,35 @@ class BaseChunkManager(ABC):
     such as FIFO, receding horizon, etc.
     """
     
-    def __init__(self, chunk_size: int, exec_chunk_size: Optional[int] = None):
+    def __init__(
+        self,
+        chunk_size: int,
+        exec_chunk_size: Optional[int] = None,
+        drop_chunk_size: int = 0,
+    ):
         """
         Args:
             chunk_size: Number of actions in each chunk predicted by the policy.
-            exec_chunk_size: Number of actions to actually execute from each chunk.
+            exec_chunk_size: Number of actions to consider from each chunk.
                              If None, defaults to chunk_size (execute all actions).
                              Must be <= chunk_size.
+            drop_chunk_size: Number of earliest actions to drop from the selected
+                             execution window for latency compensation.
+                             Must satisfy 0 <= drop_chunk_size < exec_chunk_size.
         """
         self.chunk_size = chunk_size
         self.exec_chunk_size = exec_chunk_size if exec_chunk_size is not None else chunk_size
+        self.drop_chunk_size = int(drop_chunk_size)
         
         if self.exec_chunk_size > self.chunk_size:
             raise ValueError(
                 f"exec_chunk_size ({self.exec_chunk_size}) must be <= chunk_size ({self.chunk_size})"
+            )
+        if self.drop_chunk_size < 0:
+            raise ValueError("drop_chunk_size must be >= 0")
+        if self.drop_chunk_size >= self.exec_chunk_size:
+            raise ValueError(
+                f"drop_chunk_size ({self.drop_chunk_size}) must be < exec_chunk_size ({self.exec_chunk_size})"
             )
         
         self._queue = deque()
@@ -106,9 +121,12 @@ class BaseChunkManager(ABC):
             chunk: Full action chunk of shape (chunk_size, action_dim).
             
         Returns:
-            Selected actions of shape (exec_chunk_size, action_dim).
+            Selected actions of shape (exec_chunk_size - drop_chunk_size, action_dim).
         """
-        return chunk[:self.exec_chunk_size]
+        selected = chunk[:self.exec_chunk_size]
+        if self.drop_chunk_size > 0:
+            selected = selected[self.drop_chunk_size:]
+        return selected
     
     def _request_chunk(
         self,
@@ -198,17 +216,30 @@ class RecedingHorizonChunkManager(BaseChunkManager):
     This provides more reactive behavior at the cost of more computation.
     """
     
-    def __init__(self, chunk_size: int, exec_chunk_size: Optional[int] = None, replan_interval: int = 1):
+    def __init__(
+        self,
+        chunk_size: int,
+        exec_chunk_size: Optional[int] = None,
+        drop_chunk_size: int = 0,
+        replan_interval: int = 1,
+    ):
         """
         Args:
             chunk_size: Number of actions in each chunk.
-            exec_chunk_size: Number of actions to actually execute from each chunk.
+            exec_chunk_size: Number of actions to consider from each chunk.
                              If None, defaults to chunk_size.
+            drop_chunk_size: Number of earliest actions dropped from the selected
+                             execution window.
             replan_interval: How many actions to execute before replanning.
                              1 = replan every step (most reactive).
         """
-        super().__init__(chunk_size, exec_chunk_size)
-        self.replan_interval = min(replan_interval, self.exec_chunk_size)
+        super().__init__(
+            chunk_size=chunk_size,
+            exec_chunk_size=exec_chunk_size,
+            drop_chunk_size=drop_chunk_size,
+        )
+        effective_exec = self.exec_chunk_size - self.drop_chunk_size
+        self.replan_interval = min(replan_interval, effective_exec)
         self._steps_since_replan = 0
     
     def get_action(
@@ -246,16 +277,28 @@ class TemporalEnsembleChunkManager(BaseChunkManager):
     This is inspired by ACT (Action Chunking with Transformers) paper.
     """
     
-    def __init__(self, chunk_size: int, exec_chunk_size: Optional[int] = None, temporal_weight: float = 0.5):
+    def __init__(
+        self,
+        chunk_size: int,
+        exec_chunk_size: Optional[int] = None,
+        drop_chunk_size: int = 0,
+        temporal_weight: float = 0.5,
+    ):
         """
         Args:
             chunk_size: Number of actions in each chunk.
-            exec_chunk_size: Number of actions to actually use from each chunk.
+            exec_chunk_size: Number of actions to consider from each chunk.
                              If None, defaults to chunk_size.
+            drop_chunk_size: Number of earliest actions dropped from the selected
+                             execution window.
             temporal_weight: Weight for temporal averaging (0-1).
                              0 = use only new prediction, 1 = use only old prediction.
         """
-        super().__init__(chunk_size, exec_chunk_size)
+        super().__init__(
+            chunk_size=chunk_size,
+            exec_chunk_size=exec_chunk_size,
+            drop_chunk_size=drop_chunk_size,
+        )
         self.temporal_weight = temporal_weight
         self._pending_actions = []  # List of (remaining_steps, action_array) tuples
     

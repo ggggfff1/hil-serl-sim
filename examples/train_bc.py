@@ -26,7 +26,7 @@ from serl_launcher.utils.launcher import (
     make_trainer_config,
     make_wandb_logger,
 )
-from serl_launcher.utils.train_utils import load_resnet10_params, load_resnet18_params
+from serl_launcher.utils.train_utils import load_resnet10_params, load_resnet18_params, load_mobilenetv2_params
 from serl_launcher.data.data_store import MemoryEfficientReplayBufferDataStore
 
 from experiments.mappings import CONFIG_MAPPING
@@ -68,6 +68,10 @@ flags.DEFINE_integer(
 flags.DEFINE_integer(
     "exec_chunk_size", None,
     "Number of actions to actually execute from each chunk. If not set, defaults to chunk_size. Must be <= chunk_size."
+)
+flags.DEFINE_integer(
+    "drop_chunk_size", 0,
+    "Number of earliest actions to drop from the selected execution chunk for latency compensation. Must satisfy 0 <= drop_chunk_size < exec_chunk_size.",
 )
 
 # Flow Matching specific flags
@@ -312,6 +316,12 @@ def main(_):
     
     if use_chunking:
         print_green(f"Policy: {policy_type}, chunk_size={chunk_size}, strategy={FLAGS.chunk_strategy}")
+        if FLAGS.drop_chunk_size > 0:
+            print_yellow(
+                f"Latency compensation enabled: exec_chunk_size={FLAGS.exec_chunk_size or chunk_size}, "
+                f"drop_chunk_size={FLAGS.drop_chunk_size}, "
+                f"effective_exec={ (FLAGS.exec_chunk_size or chunk_size) - FLAGS.drop_chunk_size }"
+            )
     
     if FLAGS.exp_name == 'pick_cube_sim' or FLAGS.exp_name == 'so101_pick_cube_sim':
         if eval_mode:
@@ -376,7 +386,9 @@ def main(_):
             freeze_encoder=FLAGS.fm_freeze_encoder,
         )
         if FLAGS.fm_use_pretrained_backbone:
-            if "resnet18" in FLAGS.fm_encoder_type:
+            if "mobilenetv2" in FLAGS.fm_encoder_type:
+                bc_agent = load_mobilenetv2_params(bc_agent, image_keys=config.image_keys)
+            elif "resnet18" in FLAGS.fm_encoder_type:
                 bc_agent = load_resnet18_params(bc_agent, image_keys=config.image_keys)
             elif "resnet10" in FLAGS.fm_encoder_type:
                 bc_agent = load_resnet10_params(bc_agent, image_keys=config.image_keys)
@@ -407,11 +419,16 @@ def main(_):
     chunk_manager = None
     if use_chunking:
         if FLAGS.chunk_strategy == "fifo":
-            chunk_manager = FIFOChunkManager(chunk_size=chunk_size, exec_chunk_size=FLAGS.exec_chunk_size)
+            chunk_manager = FIFOChunkManager(
+                chunk_size=chunk_size,
+                exec_chunk_size=FLAGS.exec_chunk_size,
+                drop_chunk_size=FLAGS.drop_chunk_size,
+            )
         elif FLAGS.chunk_strategy == "receding":
             chunk_manager = RecedingHorizonChunkManager(
                 chunk_size=chunk_size,
                 exec_chunk_size=FLAGS.exec_chunk_size,
+                drop_chunk_size=FLAGS.drop_chunk_size,
                 replan_interval=FLAGS.replan_interval,
             )
         else:

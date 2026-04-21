@@ -55,6 +55,34 @@ class VideoCapture:
             frame = self.last_frame
         return frame
 
+    def read_fresh(self, timeout: float = 0.1):
+        """Flush any stale buffered frame and wait for the next fresh one.
+
+        Call this after a sleep / delay to ensure the returned image
+        reflects the current physical state rather than a pre-delay capture.
+
+        Falls back to ``read()`` if no new frame arrives within *timeout*.
+        """
+        # Drain anything already buffered (stale)
+        drained = None
+        while True:
+            try:
+                drained = self.q.get_nowait()
+            except queue.Empty:
+                break
+
+        # Wait for the very next frame produced by the background thread
+        try:
+            frame = self.q.get(timeout=timeout)
+            self.last_frame = frame
+            return frame
+        except queue.Empty:
+            # Background thread didn't deliver in time; best-effort fallback
+            if drained is not None:
+                self.last_frame = drained
+                return drained
+            return self.last_frame
+
     def close(self):
         self.enable = False
         self.t.join()

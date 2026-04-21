@@ -668,14 +668,21 @@ class So101LeaderEnv(So101Env):
 
         self.curr_path_length += 1
 
-        obs = self._get_obs()
+        # obs_get_time=time.time()
+        # obs = self._get_obs()
+        # obs_get_time = time.time() - obs_get_time
         reward = 0
         done = self.curr_path_length >= self.max_episode_length or self.terminate
 
         dt = time.time() - start_time
         time.sleep(max(0, (1.0 / self.hz) - dt))
-        # logger.info(f"obs_fps: {1/dt}")
-        # dt = time.time() - start_time
-        # logger.info(f"real_fps: {1/dt}")
+        obs_get_time=time.time()
+        obs = self._get_obs()
+        obs_get_time = time.time() - obs_get_time
+
+
+        logger.info(f"obs_fps: {1/obs_get_time}")
+        dt = time.time() - start_time
+        logger.info(f"real_fps: {1/dt}")
 
         return obs, reward, done, False, {"succeed": False}

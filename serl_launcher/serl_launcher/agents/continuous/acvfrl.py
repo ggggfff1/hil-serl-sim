@@ -509,6 +509,17 @@ class ACVFRLAgent(flax.struct.PyTreeNode):
                 )
                 for k in image_keys
             }
+        elif encoder_type == "mobilenetv2-spatial-softmax":
+            from serl_launcher.vision.mobilenet_v2 import MobileNetV2Encoder
+            image_encoders = {
+                k: FMRgbEncoder(
+                    backbone=MobileNetV2Encoder(
+                        name=f"backbone_{k}",
+                    ),
+                    num_keypoints=32,
+                )
+                for k in image_keys
+            }
         else:
             raise NotImplementedError(f"Unknown encoder type: {encoder_type}")
 

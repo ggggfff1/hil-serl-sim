@@ -174,6 +174,28 @@ def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video
     
     total_reward = 0.0
     #step_delay = 1.0 / 15.0 / replay_speed  # 15Hz control frequency
+
+    def _prepare_image_for_display(obs_dict, cam_key):
+        """Fetch camera image from obs and convert to display-ready BGR image."""
+        if obs_dict is None:
+            return None
+        if cam_key not in obs_dict:
+            return None
+
+        img = obs_dict[cam_key]
+        if img is None:
+            return None
+
+        # Remove optional batch dimension: (1, H, W, 3) -> (H, W, 3)
+        if hasattr(img, "ndim") and img.ndim == 4 and img.shape[0] == 1:
+            img = img[0]
+
+        # Ensure uint8 for OpenCV display
+        if img.dtype != np.uint8:
+            img = np.clip(img, 0, 255).astype(np.uint8)
+
+        img_display = cv2.resize(img, (256, 256))
+        return cv2.cvtColor(img_display, cv2.COLOR_RGB2BGR)
     
     for step_idx, transition in enumerate(episode):
         # Get saved action
@@ -196,28 +218,32 @@ def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video
             action_exec = action
 
         # Execute action on real robot
-        _, _, _, _, info = env.step(action_exec)
+        current_obs, _, _, _, info = env.step(action_exec)
         
         # Display recorded camera images from transition (not current obs)
-        if display_cameras and "observations" in transition:
-            # Concatenate images horizontally for display
-            imgs_to_show = []
-            # 图像键直接在 observations 下
+        if display_cameras:
+            # Show recorded transition images
+            recorded_imgs = []
+            if "observations" in transition:
+                for cam_key in ["front", "wrist"]:
+                    img_bgr = _prepare_image_for_display(transition["observations"], cam_key)
+                    if img_bgr is not None:
+                        recorded_imgs.append(img_bgr)
+            if recorded_imgs:
+                recorded_combined = np.concatenate(recorded_imgs, axis=1)
+                cv2.imshow("SO-101 Recorded Images (Buffer)", recorded_combined)
+
+            # Show current live camera images from environment step() observation
+            live_imgs = []
             for cam_key in ["front", "wrist"]:
-                if cam_key in transition["observations"]:
-                    img = transition["observations"][cam_key]
-                    # 去掉可能的额外维度 (1, H, W, 3) -> (H, W, 3)
-                    if img.ndim == 4 and img.shape[0] == 1:
-                        img = img[0]
-                    # Resize for display
-                    img_display = cv2.resize(img, (256, 256))
-                    # Convert RGB to BGR for OpenCV
-                    img_bgr = cv2.cvtColor(img_display, cv2.COLOR_RGB2BGR)
-                    imgs_to_show.append(img_bgr)
-            
-            if imgs_to_show:
-                combined = np.concatenate(imgs_to_show, axis=1)
-                cv2.imshow("SO-101 Recorded Images", combined)
+                img_bgr = _prepare_image_for_display(current_obs, cam_key)
+                if img_bgr is not None:
+                    live_imgs.append(img_bgr)
+            if live_imgs:
+                live_combined = np.concatenate(live_imgs, axis=1)
+                cv2.imshow("SO-101 Current Images (Live)", live_combined)
+
+            if recorded_imgs or live_imgs:
                 cv2.waitKey(1)
         
         # Save video frames from recorded images

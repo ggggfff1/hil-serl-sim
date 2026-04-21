@@ -43,7 +43,7 @@ from serl_launcher.utils.launcher import (
     make_acvfrl_agent,
     make_wandb_logger,
 )
-from serl_launcher.utils.train_utils import load_resnet10_params, load_resnet18_params
+from serl_launcher.utils.train_utils import load_resnet10_params, load_resnet18_params, load_mobilenetv2_params
 from serl_launcher.data.data_store import MemoryEfficientReplayBufferDataStore
 
 from experiments.mappings import CONFIG_MAPPING
@@ -306,7 +306,9 @@ def main(_):
     )
 
     if FLAGS.use_pretrained_backbone:
-        if "resnet18" in FLAGS.encoder_type:
+        if "mobilenetv2" in FLAGS.encoder_type:
+            agent = load_mobilenetv2_params(agent, image_keys=config.image_keys)
+        elif "resnet18" in FLAGS.encoder_type:
             agent = load_resnet18_params(agent, image_keys=config.image_keys)
         elif "resnet10" in FLAGS.encoder_type:
             agent = load_resnet10_params(agent, image_keys=config.image_keys)
