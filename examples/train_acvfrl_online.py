@@ -63,7 +63,7 @@ from serl_launcher.utils.train_utils import load_resnet10_params, load_resnet18_
 from serl_launcher.data.data_store import MemoryEfficientReplayBufferDataStore
 
 from experiments.mappings import CONFIG_MAPPING
-from data_pipeline import DataPipeline, ActionNormalizer, RewardBias
+from data_pipeline import DataPipeline, ActionNormalizer, RewardBias, build_pipeline
 from chunk_manager import FIFOChunkManager, RecedingHorizonChunkManager
 
 FLAGS = flags.FLAGS
@@ -109,6 +109,10 @@ flags.DEFINE_string("pretrain_checkpoint_path", None,
     "Path to pretrained ACVFRL offline checkpoint.")
 
 flags.DEFINE_float("reward_bias", 0.0, "Constant added to rewards (e.g. -1.0 for sparse {0,1} -> {-1,0}).")
+flags.DEFINE_string(
+    "action_mode", "absolute",
+    "Action space mode: 'absolute' or 'delta'."
+)
 flags.DEFINE_boolean("debug", False, "Debug mode (disables wandb logging).")
 
 devices = jax.local_devices()
@@ -169,7 +173,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng,
                     )
                     actions = jax.device_get(actions)
 
-                actions = pipeline.denormalize_action(actions)
+                actions = pipeline.denormalize_action(actions, obs=obs)
                 next_obs, reward, done, truncated, info = env.step(actions)
                 obs = next_obs
 
@@ -252,7 +256,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng,
                     noise = np.random.normal(0, FLAGS.exploration_noise, actions.shape)
                     actions = np.clip(actions + noise, -1, 1)
 
-                actions = pipeline.denormalize_action(actions)
+                actions = pipeline.denormalize_action(actions, obs=obs)
 
         with timer.context("step_env"):
             next_obs, reward, done, truncated, info = env.step(actions)
@@ -471,16 +475,7 @@ def main(_):
         )
     env = RecordEpisodeStatistics(env)
 
-    if hasattr(config, 'get_data_pipeline'):
-        pipeline = config.get_data_pipeline(env)
-    else:
-        pipeline = DataPipeline()
-        al, ah = env.action_space.low, env.action_space.high
-        if not (np.allclose(al, -1.0) and np.allclose(ah, 1.0)):
-            pipeline.add(ActionNormalizer(env.action_space))
-            print_green(
-                f"Auto-added ActionNormalizer: [{al.min():.2f}..{ah.max():.2f}] -> [-1, 1]"
-            )
+    pipeline = build_pipeline(env, config, action_mode=FLAGS.action_mode)
 
     if FLAGS.reward_bias != 0.0:
         pipeline.add(RewardBias(FLAGS.reward_bias))

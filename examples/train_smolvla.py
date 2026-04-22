@@ -38,7 +38,7 @@ from serl_launcher.utils.task_token_utils import (
 
 from experiments.config import DefaultTrainingConfig
 from experiments.mappings import CONFIG_MAPPING
-from data_pipeline import ActionNormalizer, DataPipeline
+from data_pipeline import ActionNormalizer, DataPipeline, build_pipeline
 
 FLAGS = flags.FLAGS
 
@@ -53,6 +53,10 @@ flags.DEFINE_string(
 flags.DEFINE_integer("eval_n_trajs", 0, "Number of trajectories to evaluate.")
 flags.DEFINE_integer("train_steps", 20_000, "Number of SmolVLA update steps.")
 flags.DEFINE_bool("save_video", False, "Save video during evaluation.")
+flags.DEFINE_string(
+    "action_mode", "absolute",
+    "Action space mode: 'absolute' or 'delta'."
+)
 flags.DEFINE_bool("debug", False, "Debug mode. Disables wandb logging.")
 flags.DEFINE_integer(
     "batch_size",
@@ -415,7 +419,7 @@ def eval_smolvla(
 
             action = queued_actions.popleft()
             steps_since_replan += 1
-            action_denorm = pipeline.denormalize_action(action)
+            action_denorm = pipeline.denormalize_action(action, obs=obs)
             obs, reward, done, truncated, info = env.step(action_denorm)
             step_count += 1
 
@@ -515,16 +519,7 @@ def main(_):
         )
     env = RecordEpisodeStatistics(env)
 
-    if hasattr(config, "get_data_pipeline"):
-        pipeline = config.get_data_pipeline(env)
-    else:
-        pipeline = DataPipeline()
-        al, ah = env.action_space.low, env.action_space.high
-        if not (np.allclose(al, -1.0) and np.allclose(ah, 1.0)):
-            pipeline.add(ActionNormalizer(env.action_space))
-            print_green(
-                f"Auto-added ActionNormalizer: [{al.min():.2f}..{ah.max():.2f}] -> [-1, 1]"
-            )
+    pipeline = build_pipeline(env, config, action_mode=FLAGS.action_mode)
 
     norm_obs_space = pipeline.get_obs_space(env.observation_space)
     norm_action_space = pipeline.get_action_space(env.action_space)

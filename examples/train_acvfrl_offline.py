@@ -48,7 +48,7 @@ from serl_launcher.data.data_store import MemoryEfficientReplayBufferDataStore
 
 from experiments.mappings import CONFIG_MAPPING
 from experiments.config import DefaultTrainingConfig
-from data_pipeline import DataPipeline, ActionNormalizer, RewardBias
+from data_pipeline import DataPipeline, ActionNormalizer, RewardBias, build_pipeline
 from chunk_manager import FIFOChunkManager, RecedingHorizonChunkManager
 
 FLAGS = flags.FLAGS
@@ -85,6 +85,10 @@ flags.DEFINE_float("actor_lr", 3e-4, "Actor learning rate.")
 
 flags.DEFINE_integer("policy_delay", 1, "Update actor every N training steps.")
 flags.DEFINE_float("reward_bias", 0.0, "Constant added to rewards (e.g. -1.0 for sparse {0,1} -> {-1,0}).")
+flags.DEFINE_string(
+    "action_mode", "absolute",
+    "Action space mode: 'absolute' or 'delta'."
+)
 flags.DEFINE_boolean("debug", False, "Debug mode (disables wandb logging).")
 
 devices = jax.local_devices()
@@ -138,7 +142,7 @@ def eval(env, agent, sampling_rng, pipeline=None, chunk_manager=None):
                 )
                 action = jax.device_get(actions)[0]
 
-            action_denorm = pipeline.denormalize_action(action)
+            action_denorm = pipeline.denormalize_action(action, obs=obs)
             next_obs, reward, done, truncated, info = env.step(action_denorm)
 
             obs = next_obs
@@ -257,16 +261,7 @@ def main(_):
         )
     env = RecordEpisodeStatistics(env)
 
-    if hasattr(config, 'get_data_pipeline'):
-        pipeline = config.get_data_pipeline(env)
-    else:
-        pipeline = DataPipeline()
-        al, ah = env.action_space.low, env.action_space.high
-        if not (np.allclose(al, -1.0) and np.allclose(ah, 1.0)):
-            pipeline.add(ActionNormalizer(env.action_space))
-            print_green(
-                f"Auto-added ActionNormalizer: [{al.min():.2f}..{ah.max():.2f}] -> [-1, 1]"
-            )
+    pipeline = build_pipeline(env, config, action_mode=FLAGS.action_mode)
 
     if FLAGS.reward_bias != 0.0:
         pipeline.add(RewardBias(FLAGS.reward_bias))

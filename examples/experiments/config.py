@@ -37,6 +37,12 @@ class DefaultTrainingConfig:
     # "single-arm-fixed-gripper", "dual-arm-fixed-gripper" for without learned gripper (i.e. pregrasped)
     setup_mode: str = "single-arm-fixed-gripper"
 
+    # ---- Delta action space (used when --action_mode=delta) ----
+    # max_delta: per-joint delta range. None = auto from (joint_high - joint_low)/2
+    max_delta = None
+    joint_dim: int = 6
+    joint_pos_slice: slice = slice(6, 12)
+
     @abstractmethod
     def get_environment(self, fake_env=False, save_video=False, classifier=False):
         raise NotImplementedError

@@ -16,7 +16,7 @@ from natsort import natsorted
 import cv2
 
 from experiments.mappings import CONFIG_MAPPING
-from data_pipeline import DataPipeline, ActionNormalizer
+from data_pipeline import DataPipeline, ActionNormalizer, build_pipeline
 
 FLAGS = flags.FLAGS
 
@@ -29,6 +29,10 @@ flags.DEFINE_string("video_path", "./replay_videos", "Path to save replay videos
 flags.DEFINE_float("replay_speed", 1.0, "Replay speed multiplier (1.0 = normal speed).")
 flags.DEFINE_boolean("show_rewards", True, "Display rewards during replay.")
 flags.DEFINE_boolean("display_cameras", True, "Display real-time camera feed.")
+flags.DEFINE_string(
+    "action_mode", "absolute",
+    "Action space mode: 'absolute' or 'delta'."
+)
 flags.DEFINE_boolean(
     "use_pipeline", True,
     "Verify pipeline: normalize raw action → [-1,1] then denormalize back before execution. "
@@ -45,16 +49,27 @@ def print_yellow(x):
 
 
 def load_pkl_data(pkl_file):
-    """Load transitions from a pkl file (demo or buffer data)
+    """Load transitions from a pkl file or directory containing transitions.pkl.
     
     Args:
-        pkl_file: Path to pkl file
+        pkl_file: Path to a .pkl file, or a directory that contains transitions.pkl
     
     Returns:
         List of transitions
     """
     if not os.path.exists(pkl_file):
-        raise ValueError(f"Pkl file does not exist: {pkl_file}")
+        raise ValueError(f"Path does not exist: {pkl_file}")
+
+    if os.path.isdir(pkl_file):
+        candidate = os.path.join(pkl_file, "transitions.pkl")
+        if os.path.exists(candidate):
+            pkl_file = candidate
+        else:
+            pkls = sorted(glob.glob(os.path.join(pkl_file, "*.pkl")))
+            if not pkls:
+                raise ValueError(f"No .pkl files found in directory: {pkl_file}")
+            pkl_file = pkls[0]
+        print_green(f"Resolved directory to: {pkl_file}")
     
     print_green(f"Loading pkl file: {pkl_file}")
     with open(pkl_file, "rb") as f:
@@ -204,9 +219,10 @@ def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video
         done = transition['dones']
 
         # Pipeline roundtrip: raw → normalize → denormalize → execute
+        obs = transition.get("observations")
         if pipeline is not None:
-            action_norm = pipeline.normalize_action(action)
-            action_exec = pipeline.denormalize_action(action_norm)
+            action_norm = pipeline.normalize_action(action, obs=obs)
+            action_exec = pipeline.denormalize_action(action_norm, obs=obs)
             if step_idx < 5:
                 diff = np.abs(action - action_exec)
                 print(f"  [pipeline diag step={step_idx}]"
@@ -323,22 +339,10 @@ def main(_):
     
     print_green("Real robot environment initialized successfully!")
 
-    # Build data pipeline (same logic as train_bc.py / train_rlpd.py)
+    # Build data pipeline
     pipeline = None
     if FLAGS.use_pipeline:
-        if hasattr(config, 'get_data_pipeline'):
-            pipeline = config.get_data_pipeline(env)
-        else:
-            pipeline = DataPipeline()
-            al, ah = env.action_space.low, env.action_space.high
-            if not (np.allclose(al, -1.0) and np.allclose(ah, 1.0)):
-                pipeline.add(ActionNormalizer(env.action_space))
-                print_green(
-                    f"Pipeline: ActionNormalizer [{al.min():.3f}..{ah.max():.3f}] ↔ [-1, 1]"
-                )
-            else:
-                print_yellow("Action space already in [-1, 1], pipeline is identity.")
-                pipeline = None
+        pipeline = build_pipeline(env, config, action_mode=FLAGS.action_mode)
 
     # Load pkl data
     print_green("\nLoading pkl data...")

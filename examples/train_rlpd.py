@@ -46,7 +46,7 @@ from serl_launcher.utils.launcher import (
 from serl_launcher.data.data_store import MemoryEfficientReplayBufferDataStore
 
 from experiments.mappings import CONFIG_MAPPING
-from data_pipeline import DataPipeline, ActionNormalizer
+from data_pipeline import DataPipeline, ActionNormalizer, build_pipeline
 
 FLAGS = flags.FLAGS
 
@@ -62,6 +62,10 @@ flags.DEFINE_integer("eval_checkpoint_step", 0, "Step to evaluate the checkpoint
 flags.DEFINE_integer("eval_n_trajs", 0, "Number of trajectories to evaluate.")
 flags.DEFINE_boolean("save_video", False, "Save video.")
 
+flags.DEFINE_string(
+    "action_mode", "absolute",
+    "Action space mode: 'absolute' or 'delta'."
+)
 flags.DEFINE_boolean(
     "debug", False, "Debug mode."
 )  # debug mode will disable wandb logging
@@ -109,7 +113,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, pipeline=None,
                     argmax=False,
                     seed=key
                 )
-                actions = pipeline.denormalize_action(jax.device_get(actions))
+                actions = pipeline.denormalize_action(jax.device_get(actions), obs=obs)
 
                 next_obs, reward, done, truncated, info = env.step(actions)
                 obs = next_obs
@@ -182,7 +186,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, pipeline=None,
                     seed=key,
                     argmax=False,
                 )
-                actions = pipeline.denormalize_action(jax.device_get(actions))
+                actions = pipeline.denormalize_action(jax.device_get(actions), obs=obs)
 
         # Step environment
         with timer.context("step_env"):
@@ -446,18 +450,7 @@ def main(_):
     env = RecordEpisodeStatistics(env)
 
     # ---- Build data pipeline ----
-    # If the config provides a factory, use it; otherwise auto-detect.
-    if hasattr(config, 'get_data_pipeline'):
-        pipeline = config.get_data_pipeline(env)
-    else:
-        pipeline = DataPipeline()
-        # Auto-add ActionNormalizer when action space is not already [-1, 1]
-        al, ah = env.action_space.low, env.action_space.high
-        if not (np.allclose(al, -1.0) and np.allclose(ah, 1.0)):
-            pipeline.add(ActionNormalizer(env.action_space))
-            print_green(
-                f"Auto-added ActionNormalizer: [{al.min():.2f}..{ah.max():.2f}] → [-1, 1]"
-            )
+    pipeline = build_pipeline(env, config, action_mode=FLAGS.action_mode)
 
     # Normalised spaces for the agent & replay buffers
     norm_action_space = pipeline.get_action_space(env.action_space)

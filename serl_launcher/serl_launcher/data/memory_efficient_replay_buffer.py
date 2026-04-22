@@ -295,7 +295,19 @@ class MemoryEfficientReplayBuffer(ReplayBuffer):
         batch["action_chunks"] = action_chunks
         batch["chunk_valid"] = valid
         batch["chunk_masks"] = masks
-        
+
+        # state_chunks: per-timestep state for delta action transforms
+        if "state" in self.dataset_dict["observations"]:
+            state_data = self.dataset_dict["observations"]["state"]
+            if state_data.ndim == 3:
+                # (N, obs_horizon, state_dim) → take last timestep
+                state_for_chunks = state_data[clamped_indices.flatten(), -1, :]
+            else:
+                state_for_chunks = state_data[clamped_indices.flatten()]
+            batch["state_chunks"] = state_for_chunks.reshape(
+                batch_size, chunk_size, -1
+            )
+
         return frozen_dict.freeze(batch)
 
     def _compute_chunk_boundaries(self):

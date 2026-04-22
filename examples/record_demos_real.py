@@ -108,10 +108,37 @@ def main(_):
         total_episodes=success_count,
         total_transitions=len(success_transitions),
     )
+    real_fps = getattr(env.unwrapped, "hz", 10)
+    obs_horizon = getattr(env, "obs_horizon", 1)
+
+    base_env = env.unwrapped
+    action_scale = getattr(base_env, "_action_scale", None)
+    env_is_leader = hasattr(base_env, "max_step_delta")
+
+    action_type = "absolute" if env_is_leader else "delta_normalized"
+
+    env_extra = {
+        "action_type": action_type,
+        "env_class": base_env.__class__.__name__,
+    }
+    if action_scale is not None:
+        env_extra["action_scale"] = action_scale.tolist()
+    if env_is_leader:
+        env_extra["max_step_delta"] = base_env.max_step_delta.tolist()
+    qpos_min = getattr(base_env, "_qpos_min", None)
+    qpos_max = getattr(base_env, "_qpos_max", None)
+    if qpos_min is not None:
+        env_extra["joint_limits_low"] = qpos_min.tolist()
+    if qpos_max is not None:
+        env_extra["joint_limits_high"] = qpos_max.tolist()
+
     ds_info = create_dataset_info(
         env=env, config=config, task=FLAGS.task,
         total_episodes=success_count,
         total_transitions=len(success_transitions),
+        fps=real_fps,
+        obs_horizon=obs_horizon,
+        extra=env_extra,
     )
     save_demo_dataset(
         success_transitions, success_dir,

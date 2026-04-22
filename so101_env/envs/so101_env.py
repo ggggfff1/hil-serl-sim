@@ -644,6 +644,13 @@ class So101LeaderEnv(So101Env):
             low=self._qpos_min, high=self._qpos_max, dtype=np.float32
         )
 
+    @property
+    def max_step_delta(self) -> np.ndarray:
+        """Per-step delta clamp used in ``step()``."""
+        if self._max_abs_target_delta is not None:
+            return self._max_abs_target_delta
+        return self._action_scale * 1.25
+
     def step(self, action: np.ndarray):
         """Execute one environment step with absolute joint targets."""
         start_time = time.time()
@@ -654,13 +661,8 @@ class So101LeaderEnv(So101Env):
             self._target_qpos = self._read_joint_positions().astype(np.float32)
 
         # Clamp per-step target changes to avoid large jumps.
-        max_delta = (
-#            self._action_scale*2.5
-            self._action_scale * 1.25
-            if self._max_abs_target_delta is None
-            else self._max_abs_target_delta
-        )
-        delta = np.clip(action - self._target_qpos, -max_delta, max_delta)
+        delta = np.clip(action - self._target_qpos,
+                        -self.max_step_delta, self.max_step_delta)
         self._target_qpos = np.clip(
             self._target_qpos + delta, self._qpos_min, self._qpos_max
         ).astype(np.float32)

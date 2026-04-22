@@ -31,7 +31,7 @@ from serl_launcher.data.data_store import MemoryEfficientReplayBufferDataStore
 
 from experiments.mappings import CONFIG_MAPPING
 from experiments.config import DefaultTrainingConfig
-from data_pipeline import DataPipeline, ActionNormalizer
+from data_pipeline import DataPipeline, ActionNormalizer, build_pipeline
 from chunk_manager import FIFOChunkManager, RecedingHorizonChunkManager
 
 FLAGS = flags.FLAGS
@@ -109,6 +109,11 @@ flags.DEFINE_string(
     "Encoder type: 'resnet18-spatial-softmax' (11M params) or 'resnet10-spatial-softmax' (5M, faster)."
 )
 
+flags.DEFINE_string(
+    "action_mode", "absolute",
+    "Action space mode: 'absolute' (raw joint targets) or "
+    "'delta' (relative to current joint_pos, model learns deltas)."
+)
 flags.DEFINE_boolean(
     "debug", False, "Debug mode."
 )  # debug mode will disable wandb logging
@@ -192,8 +197,7 @@ def eval(
                 action = bc_agent.sample_actions(observations=obs, seed=key, **sample_kwargs)
                 action = jax.device_get(action)
             
-            # Denormalize action before env.step
-            action_denorm = pipeline.denormalize_action(action)
+            action_denorm = pipeline.denormalize_action(action, obs=obs)
             next_obs, reward, done, truncated, info = env.step(action_denorm)
             
             obs = next_obs
@@ -355,16 +359,7 @@ def main(_):
     env = RecordEpisodeStatistics(env)
 
     # ---- Build data pipeline ----
-    if hasattr(config, 'get_data_pipeline'):
-        pipeline = config.get_data_pipeline(env)
-    else:
-        pipeline = DataPipeline()
-        al, ah = env.action_space.low, env.action_space.high
-        if not (np.allclose(al, -1.0) and np.allclose(ah, 1.0)):
-            pipeline.add(ActionNormalizer(env.action_space))
-            print_green(
-                f"Auto-added ActionNormalizer: [{al.min():.2f}..{ah.max():.2f}] → [-1, 1]"
-            )
+    pipeline = build_pipeline(env, config, action_mode=FLAGS.action_mode)
     norm_action_space = pipeline.get_action_space(env.action_space)
     norm_obs_space = pipeline.get_obs_space(env.observation_space)
 

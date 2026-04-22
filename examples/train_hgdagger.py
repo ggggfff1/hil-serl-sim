@@ -37,7 +37,7 @@ from serl_launcher.utils.train_utils import load_resnet10_params, load_resnet18_
 from serl_launcher.data.data_store import MemoryEfficientReplayBufferDataStore
 
 from experiments.mappings import CONFIG_MAPPING
-from data_pipeline import DataPipeline, ActionNormalizer
+from data_pipeline import DataPipeline, ActionNormalizer, build_pipeline
 from chunk_manager import FIFOChunkManager, RecedingHorizonChunkManager
 
 FLAGS = flags.FLAGS
@@ -118,6 +118,10 @@ flags.DEFINE_string(
     "If set, skips pretraining and loads this checkpoint directly."
 )
 
+flags.DEFINE_string(
+    "action_mode", "absolute",
+    "Action space mode: 'absolute' or 'delta'."
+)
 flags.DEFINE_boolean(
     "debug", False, "Debug mode."
 )  # debug mode will disable wandb logging
@@ -213,7 +217,7 @@ def actor(agent, data_store, env, sampling_rng, pipeline=None, chunk_manager=Non
                     )
                     actions = jax.device_get(actions)
                 
-                actions = pipeline.denormalize_action(actions)
+                actions = pipeline.denormalize_action(actions, obs=obs)
 
                 next_obs, reward, done, truncated, info = env.step(actions)
                 obs = next_obs
@@ -302,7 +306,7 @@ def actor(agent, data_store, env, sampling_rng, pipeline=None, chunk_manager=Non
                 )
                 actions = jax.device_get(actions)
             
-            actions = pipeline.denormalize_action(actions)
+            actions = pipeline.denormalize_action(actions, obs=obs)
 
         # Step environment
         with timer.context("step_env"):
@@ -577,16 +581,7 @@ def main(_):
     env = RecordEpisodeStatistics(env)
 
     # ---- Build data pipeline ----
-    if hasattr(config, 'get_data_pipeline'):
-        pipeline = config.get_data_pipeline(env)
-    else:
-        pipeline = DataPipeline()
-        al, ah = env.action_space.low, env.action_space.high
-        if not (np.allclose(al, -1.0) and np.allclose(ah, 1.0)):
-            pipeline.add(ActionNormalizer(env.action_space))
-            print_green(
-                f"Auto-added ActionNormalizer: [{al.min():.2f}..{ah.max():.2f}] → [-1, 1]"
-            )
+    pipeline = build_pipeline(env, config, action_mode=FLAGS.action_mode)
     norm_action_space = pipeline.get_action_space(env.action_space)
     norm_obs_space = pipeline.get_obs_space(env.observation_space)
 
