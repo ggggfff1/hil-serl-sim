@@ -112,6 +112,15 @@ flags.DEFINE_string(
 flags.DEFINE_boolean(
     "debug", False, "Debug mode."
 )  # debug mode will disable wandb logging
+flags.DEFINE_string(
+    "wandb_mode", None,
+    "W&B mode override: 'online', 'offline', or 'disabled'. "
+    "If set, this script will export WANDB_MODE before logger init."
+)
+flags.DEFINE_string(
+    "wandb_dir", None,
+    "W&B local directory override. If set, this script will export WANDB_DIR."
+)
 
 
 devices = jax.local_devices()
@@ -253,7 +262,7 @@ def train(
             
             if step % config.log_period == 0 and wandb_logger:
                 wandb_logger.log({log_key: bc_update_info}, step=step)
-            if step > FLAGS.train_steps - 100 and step % 10 == 0:
+            if step > 0 and step % 10000 == 0:
                 checkpoints.save_checkpoint(
                     os.path.abspath(FLAGS.bc_checkpoint_path), 
                     bc_agent.state, 
@@ -447,6 +456,19 @@ def main(_):
         )
 
         # set up wandb and logging
+        if FLAGS.wandb_mode is not None:
+            wandb_mode = FLAGS.wandb_mode.lower()
+            if wandb_mode not in {"online", "offline", "disabled"}:
+                raise ValueError(
+                    f"Invalid --wandb_mode={FLAGS.wandb_mode}. "
+                    "Expected one of: online, offline, disabled."
+                )
+            os.environ["WANDB_MODE"] = wandb_mode
+            print_green(f"W&B mode set by flag: {wandb_mode}")
+        if FLAGS.wandb_dir is not None:
+            os.environ["WANDB_DIR"] = FLAGS.wandb_dir
+            print_green(f"W&B dir set by flag: {FLAGS.wandb_dir}")
+
         if policy_type == "flow_matching":
             desc_suffix = f"_fm{chunk_size}"
         elif policy_type == "bc_chunk":
