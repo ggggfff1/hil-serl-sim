@@ -7,7 +7,9 @@ Can load a pretrained ACVFRL offline checkpoint.
 
 Key features:
 - Actor-Learner architecture for distributed training
-- 50/50 sampling from demo buffer and online replay buffer (like RLPD)
+- Single replay buffer initialized with demo data (DSRL-style);
+  online transitions are added to the same buffer so the demo ratio
+  naturally decays as more online data is collected
 - Human intervention support for data collection
 - Can load pretrained ACVFRL offline checkpoint
 
@@ -26,6 +28,9 @@ Usage:
         --demo_path /path/to/demo.pkl --checkpoint_path /path/to/save
 """
 
+import os
+os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
+
 import sys
 sys.path.insert(0, '../../../')
 
@@ -37,7 +42,6 @@ import numpy as np
 import tqdm
 from absl import app, flags
 from flax.training import checkpoints
-import os
 import copy
 import pickle as pkl
 
@@ -49,7 +53,6 @@ from natsort import natsorted
 
 from serl_launcher.agents.continuous.acvfrl import ACVFRLAgent
 from serl_launcher.utils.timer_utils import Timer
-from serl_launcher.utils.train_utils import concat_batches
 
 from agentlace.trainer import TrainerServer, TrainerClient
 from agentlace.data.data_store import QueuedDataStore
@@ -131,7 +134,7 @@ def print_yellow(x):
 ##############################################################################
 
 
-def actor(agent, data_store, intvn_data_store, env, sampling_rng,
+def actor(agent, data_store, env, sampling_rng,
           config, pipeline=None, chunk_manager=None, task_id=0, task_map=None):
     """Actor loop for online data collection."""
     if pipeline is None:
@@ -195,23 +198,28 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng,
         else 0
     )
 
-    datastore_dict = {
-        "actor_env": data_store,
-        "actor_env_intvn": intvn_data_store,
-    }
-
     client = TrainerClient(
         "actor_env",
         FLAGS.ip,
         make_trainer_config(),
-        data_stores=datastore_dict,
+        data_stores={"actor_env": data_store},
         wait_for_server=True,
         timeout_ms=3000,
     )
 
+    # NOTE: callback is invoked from BroadcastClient's background thread.
+    # ``_recv_count`` is a mutable container so the increment is visible from
+    # the main loop without needing another ``nonlocal`` declaration.
+    _recv_count = {"n": 0}
+
     def update_params(params):
         nonlocal agent
         agent = agent.replace(state=agent.state.replace(params=params))
+        _recv_count["n"] += 1
+        if _recv_count["n"] == 1 or _recv_count["n"] % 5 == 0:
+            print_green(
+                f"[actor] received {_recv_count['n']} network update(s) from learner"
+            )
 
     client.recv_network_callback(update_params)
 
@@ -293,7 +301,6 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng,
             transitions.append(copy.deepcopy(transition))
 
             if already_intervened:
-                intvn_data_store.insert(transition)
                 demo_transitions.append(copy.deepcopy(transition))
 
             obs = next_obs
@@ -340,9 +347,9 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng,
 ##############################################################################
 
 
-def learner(rng, agent, replay_buffer, demo_buffer, config,
+def learner(rng, agent, replay_buffer, config,
             wandb_logger=None, pipeline=None):
-    """Learner loop for ACVFRL online training."""
+    """Learner loop for ACVFRL online training (single-buffer, DSRL-style)."""
     if pipeline is None:
         pipeline = DataPipeline()
 
@@ -362,7 +369,6 @@ def learner(rng, agent, replay_buffer, demo_buffer, config,
 
     server = TrainerServer(make_trainer_config(), request_callback=stats_callback)
     server.register_data_store("actor_env", replay_buffer)
-    server.register_data_store("actor_env_intvn", demo_buffer)
     server.start(threaded=True)
 
     pbar = tqdm.tqdm(
@@ -384,14 +390,11 @@ def learner(rng, agent, replay_buffer, demo_buffer, config,
     chunk_size = FLAGS.chunk_size
 
     replay_iterator = replay_buffer.get_chunk_iterator(
-        batch_size=config.batch_size // 2,
+        batch_size=config.batch_size,
         chunk_size=chunk_size,
         device=sharding.replicate(),
-    )
-    demo_iterator = demo_buffer.get_chunk_iterator(
-        batch_size=config.batch_size // 2,
-        chunk_size=chunk_size,
-        device=sharding.replicate(),
+        discount=FLAGS.discount,
+        reward_bias=FLAGS.reward_bias,
     )
 
     timer = Timer()
@@ -405,8 +408,6 @@ def learner(rng, agent, replay_buffer, demo_buffer, config,
         for critic_step in range(config.cta_ratio - 1):
             with timer.context("sample_replay_buffer"):
                 batch = next(replay_iterator)
-                demo_batch = next(demo_iterator)
-                batch = concat_batches(batch, demo_batch, axis=0)
                 batch = pipeline.normalize_batch(batch)
 
             with timer.context("train_critics"):
@@ -416,8 +417,6 @@ def learner(rng, agent, replay_buffer, demo_buffer, config,
 
         with timer.context("train"):
             batch = next(replay_iterator)
-            demo_batch = next(demo_iterator)
-            batch = concat_batches(batch, demo_batch, axis=0)
             batch = pipeline.normalize_batch(batch)
 
             if step % FLAGS.policy_delay == 0:
@@ -478,8 +477,16 @@ def main(_):
     pipeline = build_pipeline(env, config, action_mode=FLAGS.action_mode)
 
     if FLAGS.reward_bias != 0.0:
-        pipeline.add(RewardBias(FLAGS.reward_bias))
-        print_green(f"Added RewardBias({FLAGS.reward_bias}): reward' = reward + ({FLAGS.reward_bias})")
+        # NOTE: ``reward_bias`` MUST be applied per-step *before* the chunk
+        # cumulative reward is computed in the replay buffer. Applying it to
+        # the already-accumulated chunk reward (via pipeline.RewardBias) is
+        # semantically wrong for chunk-level TD and leads to an incorrect Q
+        # fixed point. We therefore pass ``reward_bias`` straight into the
+        # chunk iterator and do NOT add ``RewardBias`` to the pipeline.
+        print_green(
+            f"reward_bias={FLAGS.reward_bias} will be applied per-step in the "
+            f"chunk iterator (before cumulative-reward computation)."
+        )
 
     norm_action_space = pipeline.get_action_space(env.action_space)
     norm_obs_space = pipeline.get_obs_space(env.observation_space)
@@ -578,12 +585,6 @@ def main(_):
     if FLAGS.learner:
         sampling_rng = jax.device_put(sampling_rng, device=sharding.replicate())
         replay_buffer, wandb_logger = create_replay_buffer_and_wandb_logger()
-        demo_buffer = MemoryEfficientReplayBufferDataStore(
-            env.observation_space,
-            env.action_space,
-            capacity=config.replay_buffer_capacity,
-            image_keys=config.image_keys,
-        )
 
         from serl_launcher.data.data_store import populate_data_store as _populate
         from serl_launcher.utils.task_token_utils import (
@@ -603,32 +604,24 @@ def main(_):
             print_green(f"Learner task_map: {learner_task_map}")
 
         assert FLAGS.demo_path is not None, "Must provide --demo_path for learner"
-        _populate(demo_buffer, list(FLAGS.demo_path), default_task_id=0)
-        print_green(f"Demo buffer size: {len(demo_buffer)}")
-        print_green(f"Online buffer size: {len(replay_buffer)}")
+        _populate(replay_buffer, list(FLAGS.demo_path), default_task_id=0)
+        print_green(f"Loaded demo data into replay buffer. Size: {len(replay_buffer)}")
 
-        if FLAGS.checkpoint_path is not None and os.path.exists(
-            os.path.join(FLAGS.checkpoint_path, "buffer")
-        ):
-            buffer_files = sorted(glob.glob(os.path.join(FLAGS.checkpoint_path, "buffer/*.pkl")))
-            if buffer_files:
-                _populate(replay_buffer, buffer_files, default_task_id=0)
-            print_green(f"Loaded buffer data. Replay buffer size: {len(replay_buffer)}")
+        if FLAGS.checkpoint_path is not None:
+            for sub in ("buffer", "demo_buffer"):
+                sub_dir = os.path.join(FLAGS.checkpoint_path, sub)
+                if os.path.isdir(sub_dir):
+                    sub_files = sorted(glob.glob(os.path.join(sub_dir, "*.pkl")))
+                    if sub_files:
+                        _populate(replay_buffer, sub_files, default_task_id=0)
+                        print_green(f"Loaded {sub} data. Replay buffer size: {len(replay_buffer)}")
 
-        if FLAGS.checkpoint_path is not None and os.path.exists(
-            os.path.join(FLAGS.checkpoint_path, "demo_buffer")
-        ):
-            demo_files = sorted(glob.glob(os.path.join(FLAGS.checkpoint_path, "demo_buffer/*.pkl")))
-            if demo_files:
-                _populate(demo_buffer, demo_files, default_task_id=0)
-            print_green(f"Loaded demo buffer. Demo buffer size: {len(demo_buffer)}")
-
-        print_green("Starting ACVFRL online learner loop")
+        print_green(f"Total replay buffer size: {len(replay_buffer)}")
+        print_green("Starting ACVFRL online learner loop (single-buffer, DSRL-style)")
         learner(
             sampling_rng,
             agent,
             replay_buffer,
-            demo_buffer=demo_buffer,
             config=config,
             wandb_logger=wandb_logger,
             pipeline=pipeline,
@@ -637,7 +630,6 @@ def main(_):
     elif FLAGS.actor:
         sampling_rng = jax.device_put(sampling_rng, sharding.replicate())
         data_store = QueuedDataStore(50000)
-        intvn_data_store = QueuedDataStore(50000)
 
         from serl_launcher.utils.task_token_utils import (
             collect_task_maps_from_demo_paths, resolve_task_id,
@@ -663,7 +655,6 @@ def main(_):
         actor(
             agent,
             data_store,
-            intvn_data_store,
             env,
             sampling_rng,
             config=config,

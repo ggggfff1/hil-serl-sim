@@ -77,18 +77,30 @@ class MemoryEfficientReplayBufferDataStore(MemoryEfficientReplayBuffer, DataStor
                 *args, **kwargs
             )
 
-    def get_chunk_iterator(self, batch_size: int, chunk_size: int, queue_size: int = 2, device=None):
+    def get_chunk_iterator(
+        self,
+        batch_size: int,
+        chunk_size: int,
+        queue_size: int = 2,
+        device=None,
+        discount: float = 0.99,
+        reward_bias: float = 0.0,
+    ):
         """Thread-safe chunk iterator with prefetching.
-        
+
         Args:
             batch_size: Number of transitions per batch.
             chunk_size: Number of actions in each chunk.
             queue_size: Number of batches to prefetch.
             device: JAX device to place data on.
+            discount: Discount factor for chunk-level cumulative reward
+                (see :meth:`MemoryEfficientReplayBuffer.sample_action_chunks`).
+            reward_bias: Constant added to each per-step reward BEFORE chunk
+                accumulation (see :meth:`MemoryEfficientReplayBuffer.sample_action_chunks`).
         """
         import collections
         import jax
-        
+
         queue = collections.deque()
 
         def enqueue(n):
@@ -97,6 +109,8 @@ class MemoryEfficientReplayBufferDataStore(MemoryEfficientReplayBuffer, DataStor
                     data = super(MemoryEfficientReplayBufferDataStore, self).sample_action_chunks(
                         batch_size=batch_size,
                         chunk_size=chunk_size,
+                        discount=discount,
+                        reward_bias=reward_bias,
                     )
                 queue.append(jax.device_put(data, device=device))
 

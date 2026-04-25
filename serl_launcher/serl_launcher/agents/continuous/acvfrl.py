@@ -223,6 +223,9 @@ class ACVFRLAgent(flax.struct.PyTreeNode):
         if len(masks.shape) > 1:
             masks = masks[..., -1]
 
+        # Chunk-level TD: rewards 是 chunk 内累积折扣奖励 sum_{i=0}^{T-1} γ^i * r_{t+i}，
+        # masks 是 chunk 末尾的累乘 mask，next_observations 是 s_{t+T}（由
+        # sample_action_chunks 产出，见 memory_efficient_replay_buffer.py）。
         discount_factor = self.config["discount"] ** self.config["horizon"]
         target_q = rewards + discount_factor * masks * target_next_q
 

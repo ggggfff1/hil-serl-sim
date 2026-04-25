@@ -14,6 +14,9 @@ Usage:
     python train_acvfrl_offline.py --exp_name so101_pick_cube_real \
         --checkpoint_path /path/to/ckpt \
         --eval_n_trajs 20
+
+    # Resume (same --checkpoint_path; loads latest checkpoint_* and continues)
+    python train_acvfrl_offline.py ... --resume
 """
 
 import os
@@ -90,10 +93,35 @@ flags.DEFINE_string(
     "Action space mode: 'absolute' or 'delta'."
 )
 flags.DEFINE_boolean("debug", False, "Debug mode (disables wandb logging).")
+flags.DEFINE_boolean(
+    "resume",
+    False,
+    "If True, load latest Flax checkpoint under --checkpoint_path and continue "
+    "from the next step until --train_steps (same flags as original run).",
+)
 
 devices = jax.local_devices()
 num_devices = len(devices)
 sharding = jax.sharding.PositionalSharding(devices)
+
+
+def _latest_offline_checkpoint_dir(ckpt_root: str):
+    """Directory of the newest Flax step checkpoint, or None."""
+    root = os.path.abspath(ckpt_root)
+    latest = checkpoints.latest_checkpoint(root)
+    if latest is not None:
+        return latest
+    candidates = glob.glob(os.path.join(root, "checkpoint_*"))
+    if not candidates:
+        return None
+
+    def _step(p):
+        try:
+            return int(os.path.basename(os.path.normpath(p)).split("_", 1)[1])
+        except (IndexError, ValueError):
+            return -1
+
+    return max(candidates, key=_step)
 
 
 def print_green(x):
@@ -169,17 +197,28 @@ def eval(env, agent, sampling_rng, pipeline=None, chunk_manager=None):
 ##############################################################################
 
 
-def train(agent, replay_buffer, config, wandb_logger=None, pipeline=None):
+def train(
+    agent,
+    replay_buffer,
+    config,
+    wandb_logger=None,
+    pipeline=None,
+    start_step: int = 0,
+):
     if pipeline is None:
         pipeline = DataPipeline()
 
     chunk_size = FLAGS.chunk_size
     print_green(f"Training ACVFRL offline with action chunks (chunk_size={chunk_size})")
+    if start_step > 0:
+        print_green(f"Resuming from step {start_step} (target {FLAGS.train_steps} total)")
 
     chunk_iterator = replay_buffer.get_chunk_iterator(
         batch_size=config.batch_size,
         chunk_size=chunk_size,
         device=sharding.replicate(),
+        discount=FLAGS.discount,
+        reward_bias=FLAGS.reward_bias,
     )
 
     timer = Timer()
@@ -188,9 +227,11 @@ def train(agent, replay_buffer, config, wandb_logger=None, pipeline=None):
     train_all_networks = frozenset({"critic", "actor"})
 
     for step in tqdm.tqdm(
-        range(FLAGS.train_steps),
+        range(start_step, FLAGS.train_steps),
         dynamic_ncols=True,
         desc="acvfrl_offline",
+        initial=start_step,
+        total=FLAGS.train_steps,
     ):
         with timer.context("sample"):
             batch = next(chunk_iterator)
@@ -264,8 +305,16 @@ def main(_):
     pipeline = build_pipeline(env, config, action_mode=FLAGS.action_mode)
 
     if FLAGS.reward_bias != 0.0:
-        pipeline.add(RewardBias(FLAGS.reward_bias))
-        print_green(f"Added RewardBias({FLAGS.reward_bias}): reward' = reward + ({FLAGS.reward_bias})")
+        # NOTE: ``reward_bias`` MUST be applied per-step *before* the chunk
+        # cumulative reward is computed in the replay buffer. Applying it to
+        # the already-accumulated chunk reward (via pipeline.RewardBias) is
+        # semantically wrong for chunk-level TD and leads to an incorrect Q
+        # fixed point. We therefore pass ``reward_bias`` straight into the
+        # chunk iterator and do NOT add ``RewardBias`` to the pipeline.
+        print_green(
+            f"reward_bias={FLAGS.reward_bias} will be applied per-step in the "
+            f"chunk iterator (before cumulative-reward computation)."
+        )
 
     norm_action_space = pipeline.get_action_space(env.action_space)
     norm_obs_space = pipeline.get_obs_space(env.observation_space)
@@ -354,14 +403,42 @@ def main(_):
         _populate(replay_buffer, demo_files, default_task_id=0)
         print_green(f"Replay buffer size: {len(replay_buffer)}")
 
-        print_green("Starting ACVFRL offline training")
-        train(
-            agent=agent,
-            replay_buffer=replay_buffer,
-            config=config,
-            wandb_logger=wandb_logger,
-            pipeline=pipeline,
-        )
+        start_step = 0
+        if FLAGS.resume:
+            latest_dir = _latest_offline_checkpoint_dir(FLAGS.checkpoint_path)
+            if latest_dir is None:
+                print(
+                    f"[resume] No checkpoint found under {FLAGS.checkpoint_path}; "
+                    "starting from step 0."
+                )
+            else:
+                ckpt = checkpoints.restore_checkpoint(
+                    os.path.abspath(FLAGS.checkpoint_path),
+                    agent.state,
+                )
+                agent = agent.replace(state=ckpt)
+                name = os.path.basename(os.path.normpath(latest_dir))
+                if name.startswith("checkpoint_"):
+                    start_step = int(name.split("_", 1)[1]) + 1
+                else:
+                    start_step = 0
+                print_green(
+                    f"[resume] Loaded latest <= {latest_dir} — continuing from step {start_step}"
+                )
+        if start_step >= FLAGS.train_steps:
+            print_green(
+                f"Nothing to do: start_step={start_step} >= train_steps={FLAGS.train_steps}"
+            )
+        else:
+            print_green("Starting ACVFRL offline training")
+            train(
+                agent=agent,
+                replay_buffer=replay_buffer,
+                config=config,
+                wandb_logger=wandb_logger,
+                pipeline=pipeline,
+                start_step=start_step,
+            )
 
     else:
         assert FLAGS.checkpoint_path is not None, "Must specify --checkpoint_path for evaluation"

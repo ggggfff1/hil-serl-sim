@@ -440,13 +440,6 @@ class SO101LeaderIntervention(gym.ActionWrapper):
         if self.intervened:
             return leader_action, True
 
-        # Policy action is still in [-1, 1] delta space → convert to absolute target.
-        if self._base_env._target_qpos is None:
-            self._base_env._target_qpos = (
-                self._base_env._read_joint_positions().astype(np.float32)
-            )
-        if np.allclose(action, 0.0):
-            action = self._base_env._target_qpos.astype(np.float32)
         action = np.clip(action, self._qpos_min, self._qpos_max)
 
         return action, False

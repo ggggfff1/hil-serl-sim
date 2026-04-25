@@ -117,6 +117,12 @@ flags.DEFINE_string(
     "Path to a pretrained checkpoint (bc_chunk or flow_matching) to load before HG-DAgger. "
     "If set, skips pretraining and loads this checkpoint directly."
 )
+flags.DEFINE_boolean(
+    "resume_learner", False,
+    "Learner only: load the latest Flax checkpoint under --checkpoint_path and continue "
+    "training from that step. Use after an interrupted run; ignores --pretrain_checkpoint_path. "
+    "Combine with --demo_buffer_path pointing at <run>/demo_buffer to reload periodic dumps."
+)
 
 flags.DEFINE_string(
     "action_mode", "absolute",
@@ -138,6 +144,21 @@ def print_green(x):
 
 def print_yellow(x):
     return print("\033[93m {}\033[00m".format(x))
+
+
+def _expand_demo_paths_to_pkls(demo_paths):
+    """Each entry may be a ``.pkl`` file or a directory of ``*.pkl`` (like ``train_acvfrl_online`` buffer dirs)."""
+    if not demo_paths:
+        return []
+    resolved = []
+    for p in demo_paths:
+        p = os.path.abspath(os.path.expanduser(p))
+        if os.path.isdir(p):
+            resolved.extend(sorted(glob.glob(os.path.join(p, "*.pkl"))))
+        else:
+            resolved.append(p)
+    return resolved
+
 
 should_reset = False
 
@@ -264,9 +285,19 @@ def actor(agent, data_store, env, sampling_rng, pipeline=None, chunk_manager=Non
     )
 
     # Function to update the agent with new params
+    # NOTE: callback is invoked from BroadcastClient's background thread.
+    # ``_recv_count`` is a mutable container so the nonlocal increment is
+    # visible from the main loop without needing a second ``nonlocal``.
+    _recv_count = {"n": 0}
+
     def update_params(params):
         nonlocal agent
         agent = agent.replace(state=agent.state.replace(params=params))
+        _recv_count["n"] += 1
+        if _recv_count["n"] == 1 or _recv_count["n"] % 5 == 0:
+            print_green(
+                f"[actor] received {_recv_count['n']} network update(s) from learner"
+            )
 
     client.recv_network_callback(update_params)
 
@@ -329,6 +360,10 @@ def actor(agent, data_store, env, sampling_rng, pipeline=None, chunk_manager=Non
                         chunk_manager.reset()
                 already_intervened = True
             else:
+                # Human just released control: drop any chunk queued during the
+                # intervention (those pops were discarded at env.step time).
+                if already_intervened and chunk_manager is not None:
+                    chunk_manager.reset()
                 already_intervened = False
 
             reward = np.asarray(reward, dtype=np.float32)
@@ -439,9 +474,36 @@ def learner(rng, agent, demo_buffer, wandb_logger=None, pipeline=None,
 
     # Pretrain BC policy to get started
     update_step = 0
-    
+
+    if FLAGS.resume_learner:
+        if not FLAGS.checkpoint_path:
+            raise app.UsageError(
+                "--resume_learner requires --checkpoint_path to the run directory"
+            )
+        run_dir = os.path.abspath(FLAGS.checkpoint_path)
+        if not os.path.isdir(run_dir):
+            raise app.UsageError(f"--checkpoint_path is not a directory: {run_dir}")
+        latest_in_run = checkpoints.latest_checkpoint(run_dir)
+        if latest_in_run is None:
+            raise app.UsageError(
+                f"No Flax checkpoint found under {run_dir}; cannot resume. "
+                f"Check that checkpoint_* folders exist."
+            )
+        try:
+            ckpt_step = int(os.path.basename(latest_in_run).split("_")[-1])
+        except ValueError as e:
+            raise app.UsageError(
+                f"Could not parse step from checkpoint dir {latest_in_run!r}"
+            ) from e
+        print_green(f"Resume: loading {latest_in_run} (learner step {ckpt_step})")
+        ckpt = checkpoints.restore_checkpoint(run_dir, agent.state)
+        agent = agent.replace(state=ckpt)
+        update_step = ckpt_step
+        print_green(
+            f"Resumed train state; main loop will start at step {update_step + 1}."
+        )
     # Check if we should load a pretrained checkpoint from a different path
-    if FLAGS.pretrain_checkpoint_path:
+    elif FLAGS.pretrain_checkpoint_path:
         print_green(f"Loading pretrained checkpoint from: {FLAGS.pretrain_checkpoint_path}")
         
         # Find the latest checkpoint and extract its step number
@@ -701,7 +763,13 @@ def main(_):
                     f"Loaded previous demo buffer data. Demo buffer size: {len(demo_buffer)}"
                 )
         if FLAGS.demo_path:
-            _populate(demo_buffer, list(FLAGS.demo_path), default_task_id=0)
+            demo_pkls = _expand_demo_paths_to_pkls(list(FLAGS.demo_path))
+            if not demo_pkls:
+                print_yellow(
+                    f"No .pkl files under --demo_path entries: {list(FLAGS.demo_path)}"
+                )
+            else:
+                _populate(demo_buffer, demo_pkls, default_task_id=0)
         print(f"demo buffer size: {len(demo_buffer)}")
         
         # learner loop

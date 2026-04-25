@@ -683,8 +683,8 @@ class So101LeaderEnv(So101Env):
         obs_get_time = time.time() - obs_get_time
 
 
-        logger.info(f"obs_fps: {1/obs_get_time}")
+        #logger.info(f"obs_fps: {1/obs_get_time}")
         dt = time.time() - start_time
-        logger.info(f"real_fps: {1/dt}")
+        #logger.info(f"real_fps: {1/dt}")
 
         return obs, reward, done, False, {"succeed": False}
