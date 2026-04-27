@@ -111,9 +111,34 @@ def load_demo_dir(dir_path: str) -> Dict[str, Any]:
         if len(pkl_files) == 1:
             pkl_path = os.path.join(dir_path, pkl_files[0])
         elif len(pkl_files) > 1:
+            # 在线训练落盘的 buffer：仅含 transitions_1000.pkl, transitions_2000.pkl, ...
+            all_sharded = all(
+                f.startswith("transitions_") and f.endswith(".pkl") for f in pkl_files
+            )
+            if all_sharded:
+                def _shard_step(name: str) -> int:
+                    body = name[len("transitions_") : -4]
+                    return int(body) if body.isdigit() else 0
+
+                ordered = sorted(pkl_files, key=_shard_step)
+                paths = [os.path.join(dir_path, f) for f in ordered]
+                first = load_demo_dataset(paths[0])
+                combined = load_transitions_from_paths(paths, default_task_id=None)
+                result: Dict[str, Any] = {
+                    "metadata": first.get("metadata", {}),
+                    "transitions": combined,
+                }
+                task_map_path = os.path.join(dir_path, _TASK_MAP_FILENAME)
+                result["task_map"] = (
+                    _load_json(task_map_path) if os.path.isfile(task_map_path) else None
+                )
+                info_path = os.path.join(dir_path, _INFO_FILENAME)
+                result["info"] = _load_json(info_path) if os.path.isfile(info_path) else None
+                return result
             raise FileNotFoundError(
                 f"Multiple .pkl files in {dir_path} and no {_TRANSITIONS_FILENAME}. "
-                "Please specify the file directly with load_demo_dataset()."
+                "If using sharded online buffers, all files must be named "
+                f"transitions_<step>.pkl. See load_transitions_from_paths()."
             )
         else:
             raise FileNotFoundError(f"No .pkl files found in {dir_path}.")

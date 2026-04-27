@@ -7,8 +7,10 @@ Usage::
         --input_dirs demo_data/batch_A demo_data/batch_B \
         --output_dir demo_data/merged
 
-Each input directory is expected to contain at least a ``transitions.pkl``
-(or any single ``.pkl``).  Optionally ``task_map.json`` and ``info.json``.
+Each input directory is expected to contain a ``transitions.pkl``, a single
+other ``.pkl``, or **sharded** online buffer files ``transitions_<step>.pkl``
+(only that pattern, sorted by step). Optionally ``task_map.json`` and
+``info.json``.
 
 The script:
   1. Validates dataset compatibility (action_dim, image_keys, state_dim, …).
@@ -16,10 +18,13 @@ The script:
   3. Writes unified transitions.pkl, task_map.json, info.json to *output_dir*.
 """
 
-import sys
-sys.path.insert(0, "../../../")
-
 import os
+import sys
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 from absl import app, flags
 
 from serl_launcher.utils.demo_utils import (

@@ -82,7 +82,8 @@ class EnvConfig(DefaultSo101Config):
 class TrainConfig(DefaultTrainingConfig):
     image_keys = ["front", "wrist"]
     classifier_keys = ["front", "wrist"]
-    proprio_keys = ["joint_pos", "joint_delta"]
+    #proprio_keys = ["joint_pos", "joint_delta"]
+    proprio_keys = ["joint_pos"]
 
     buffer_period = 1000
     checkpoint_period = 5000
