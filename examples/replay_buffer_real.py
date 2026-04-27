@@ -217,6 +217,7 @@ def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video
         action = transition['actions']
         reward = transition['rewards']
         done = transition['dones']
+        masks = transition['masks']
 
         # Pipeline roundtrip: raw → normalize → denormalize → execute
         obs = transition.get("observations")
@@ -282,6 +283,7 @@ def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video
                   f"Reward: {reward:.3f}, "
                   f"Action: {np.round(display_action, 4)}, "
                   f"Total Reward: {total_reward:.3f}, "
+                  f"Masks: {np.round(masks, 2)}, "
                   f"Done: {done}")
         
         # Control playback speed

@@ -135,6 +135,14 @@ class DefaultSo101Config:
     MAX_RELATIVE_TARGET: float | None = None  # lerobot safety limit (None = disabled)
     MAX_ABS_TARGET_DELTA: np.ndarray | None = None  # per-step clamp for absolute targets
 
+    # ---- Reward design ----
+    # Failure reward applied at the terminal step when the human marks the
+    # episode as failed. Should be << -MAX_EPISODE_LENGTH * |reward_bias|
+    # (typical reward_bias = -1) so that early termination is strictly worse
+    # than running to max_episode_length, eliminating the "death is good"
+    # incentive when a per-step bias is added during training.
+    C_FAIL: float = -1000.0
+
 
 # ---------------------------------------------------------------------------
 #  Gym environment
@@ -261,18 +269,6 @@ class So101Env(gym.Env):
         if self.save_video:
             print("Video recording enabled.")
             self.recording_frames = []
-
-        # ESC key listener to abort episode
-        from pynput import keyboard
-
-        self.terminate = False
-
-        def _on_esc(key):
-            if key == keyboard.Key.esc:
-                self.terminate = True
-
-        self.listener = keyboard.Listener(on_press=_on_esc)
-        self.listener.start()
 
         # Best-effort cleanup on exit (Ctrl+C / process termination).
         atexit.register(self._safe_close_on_exit)
@@ -462,39 +458,40 @@ class So101Env(gym.Env):
     def step(self, action: np.ndarray):
         """Execute one environment step.
 
-        1. Read current joint positions.
-        2. Compute target = current + action * scale, clipped to limits.
-        3. Send target to the robot.
-        4. Wait to maintain the desired control frequency.
-        5. Return (obs, reward, done, truncated, info).
+        Follows the Gymnasium 0.26+ API: returns
+        ``(obs, reward, terminated, truncated, info)`` with the two flags
+        kept strictly separate.
+
+        - ``terminated`` is always ``False`` here; task-level termination
+          (e.g. a human pressing ``End``) is set by upstream wrappers
+          (see :class:`KeyBoardIntervention` / :class:`SO101LeaderIntervention`).
+        - ``truncated`` becomes ``True`` only when the time budget
+          ``max_episode_length`` is exhausted.
         """
         start_time = time.time()
         action = np.clip(action, self.action_space.low, self.action_space.high)
 
-        # Initialize hold target from measured state on first step.
         if self._target_qpos is None:
             self._target_qpos = self._read_joint_positions().astype(np.float32)
 
-        # Delta control in target space (hold behavior).
         delta = action * self._action_scale
         self._target_qpos = np.clip(
             self._target_qpos + delta, self._qpos_min, self._qpos_max
         )
 
-        # Send target every step so motors keep holding against gravity.
         self._send_joint_command(self._target_qpos)
 
         self.curr_path_length += 1
 
-        # Maintain Hz
         dt = time.time() - start_time
         time.sleep(max(0, (1.0 / self.hz) - dt))
 
         obs = self._get_obs()
-        reward = 0  # reward is determined by a wrapper (classifier / human)
-        done = self.curr_path_length >= self.max_episode_length or self.terminate
+        reward = 0.0  # reward is determined by a wrapper (classifier / human)
+        terminated = False
+        truncated = self.curr_path_length >= self.max_episode_length
 
-        return obs, reward, done, False, {"succeed": False}
+        return obs, reward, terminated, truncated, {"succeed": False}
 
     def reset(self, **kwargs):
         """Reset: save video if needed, move robot to HOME_QPOS, return obs."""
@@ -504,7 +501,6 @@ class So101Env(gym.Env):
         self.curr_path_length = 0
         self._prev_qpos = None
         self._target_qpos = None
-        self.terminate = False
 
         if not self.fake_env:
             self._go_to_home()
@@ -602,8 +598,6 @@ class So101Env(gym.Env):
         if self._closed:
             return
         self._closed = True
-        if hasattr(self, "listener"):
-            self.listener.stop()
         if not self.fake_env:
             self.close_cameras()
             if hasattr(self, "_robot") and self._robot.is_connected:
@@ -652,15 +646,18 @@ class So101LeaderEnv(So101Env):
         return self._action_scale * 1.25
 
     def step(self, action: np.ndarray):
-        """Execute one environment step with absolute joint targets."""
+        """Execute one environment step with absolute joint targets.
+
+        Same Gymnasium 0.26+ contract as :meth:`So101Env.step`:
+        ``terminated=False`` (set by wrappers when needed), ``truncated``
+        flips on at ``max_episode_length``.
+        """
         start_time = time.time()
         action = np.clip(action, self._qpos_min, self._qpos_max)
 
-        # Initialize hold target from measured state on first step.
         if self._target_qpos is None:
             self._target_qpos = self._read_joint_positions().astype(np.float32)
 
-        # Clamp per-step target changes to avoid large jumps.
         delta = np.clip(action - self._target_qpos,
                         -self.max_step_delta, self.max_step_delta)
         self._target_qpos = np.clip(
@@ -670,11 +667,9 @@ class So101LeaderEnv(So101Env):
 
         self.curr_path_length += 1
 
-        # obs_get_time=time.time()
-        # obs = self._get_obs()
-        # obs_get_time = time.time() - obs_get_time
-        reward = 0
-        done = self.curr_path_length >= self.max_episode_length or self.terminate
+        reward = 0.0
+        terminated = False
+        truncated = self.curr_path_length >= self.max_episode_length
 
         dt = time.time() - start_time
         time.sleep(max(0, (1.0 / self.hz) - dt))
@@ -687,4 +682,4 @@ class So101LeaderEnv(So101Env):
         dt = time.time() - start_time
         #logger.info(f"real_fps: {1/dt}")
 
-        return obs, reward, done, False, {"succeed": False}
+        return obs, reward, terminated, truncated, {"succeed": False}

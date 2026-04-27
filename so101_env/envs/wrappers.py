@@ -228,14 +228,15 @@ class KeyBoardIntervention(gym.ActionWrapper):
 
     def step(self, action):
         new_action, replaced = self.action(action)
-        obs, rew, done, truncated, info = self.env.step(new_action)
+        obs, rew, terminated, truncated, info = self.env.step(new_action)
         if replaced:
             info["intervene_action"] = new_action
-        # End 请求结束：强制 done=True，触发 HumanClassifierWrapper
+        # End key: human-requested early termination (terminated, NOT truncated).
+        # Downstream HumanClassifierWrapper turns this into the actual reward.
         if self.request_episode_done:
-            done = True
+            terminated = True
             self.request_episode_done = False
-        return obs, rew, done, truncated, info
+        return obs, rew, terminated, truncated, info
 
     def reset(self, **kwargs):
         obs, info = self.env.reset(**kwargs)
@@ -454,13 +455,14 @@ class SO101LeaderIntervention(gym.ActionWrapper):
             )
 
         new_action, replaced = self.action(action)
-        obs, rew, done, truncated, info = self.env.step(new_action)
+        obs, rew, terminated, truncated, info = self.env.step(new_action)
         if replaced:
             info["intervene_action"] = new_action
+        # End key: human-requested early termination (terminated, NOT truncated).
         if self.request_episode_done:
-            done = True
+            terminated = True
             self.request_episode_done = False
-        return obs, rew, done, truncated, info
+        return obs, rew, terminated, truncated, info
 
     def reset(self, **kwargs):
         obs, info = self.env.reset(**kwargs)
@@ -498,14 +500,35 @@ class SO101LeaderIntervention(gym.ActionWrapper):
 
 class HumanClassifierWrapper(gym.Wrapper):
     """At the end of each episode, ask the human operator whether
-    the trajectory was successful (1) or not (0)."""
+    the trajectory was successful (1) or not (0).
+
+    Reward contract (matches the design in `pi*0.6` / RECAP):
+
+    - per-step (intermediate): reward unchanged (the env already returns 0).
+    - episode end (`terminated` OR `truncated`):
+        success -> ``rew = +1``
+        fail    -> ``rew = c_fail`` (configurable, default -1000)
+
+    A subsequent ``RewardBias(-1)`` per step combined with a sufficiently
+    negative ``c_fail`` (with ``|c_fail| >> max_episode_length``) makes the
+    cumulative return of any early-failure trajectory strictly worse than
+    that of a long trajectory that eventually fails, removing the
+    "death is good" reward-hacking incentive.
+    """
+
+    def __init__(self, env, c_fail: float = -1000.0):
+        super().__init__(env)
+        self.c_fail = float(c_fail)
 
     def step(self, action):
-        obs, rew, done, truncated, info = self.env.step(action)
-        if done:
-            rew = int(_wait_single_key_0_1("Success? (1/0): "))
-        info["succeed"] = bool(rew)
-        return obs, rew, done, truncated, info
+        obs, rew, terminated, truncated, info = self.env.step(action)
+        if terminated or truncated:
+            succeed = bool(int(_wait_single_key_0_1("Success? (1/0): ")))
+            rew = 1.0 if succeed else self.c_fail
+            info["succeed"] = succeed
+        else:
+            info["succeed"] = False
+        return obs, rew, terminated, truncated, info
 
     def reset(self, **kwargs):
         obs, info = self.env.reset(**kwargs)

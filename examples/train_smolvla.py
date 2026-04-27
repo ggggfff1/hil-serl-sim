@@ -420,7 +420,8 @@ def eval_smolvla(
             action = queued_actions.popleft()
             steps_since_replan += 1
             action_denorm = pipeline.denormalize_action(action, obs=obs)
-            obs, reward, done, truncated, info = env.step(action_denorm)
+            obs, reward, terminated, truncated, info = env.step(action_denorm)
+            done = bool(terminated or truncated)
             step_count += 1
 
             if done:

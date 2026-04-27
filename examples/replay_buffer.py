@@ -128,6 +128,7 @@ def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video
         action = transition['actions']
         reward = transition['rewards']
         done = transition['dones']
+        masks =  transition['masks']
         
         # Execute action
         obs, _, _, _, info = env.step(action)
@@ -148,6 +149,7 @@ def replay_episode(env, episode, replay_speed=1.0, show_rewards=True, save_video
                   f"Action: {action}, "
                   f"Reward: {reward:.3f}, "
                   f"Total Reward: {total_reward:.3f}, "
+                  f"Masks: {masks}"
                   f"Done: {done}")
         
         # Control playback speed

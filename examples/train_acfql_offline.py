@@ -174,12 +174,12 @@ def eval(
                 action = jax.device_get(actions)[0]
             
             action_denorm = pipeline.denormalize_action(action, obs=obs)
-            next_obs, reward, done, truncated, info = env.step(action_denorm)
-            
+            next_obs, reward, terminated, truncated, info = env.step(action_denorm)
+            done = bool(terminated or truncated)
+
             obs = next_obs
             step_count += 1
             episode_return += reward
-            done = done or truncated
             
             if done:
                 dt = time.time() - start_time

@@ -115,7 +115,8 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, pipeline=None,
                 )
                 actions = pipeline.denormalize_action(jax.device_get(actions), obs=obs)
 
-                next_obs, reward, done, truncated, info = env.step(actions)
+                next_obs, reward, terminated, truncated, info = env.step(actions)
+                done = bool(terminated or truncated)
                 obs = next_obs
 
                 if done:
@@ -190,7 +191,8 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, pipeline=None,
 
         # Step environment
         with timer.context("step_env"):
-            next_obs, reward, done, truncated, info = env.step(actions)
+            next_obs, reward, terminated, truncated, info = env.step(actions)
+            done = bool(terminated or truncated)
             if "left" in info:
                 info.pop("left")
             if "right" in info:
@@ -212,8 +214,8 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, pipeline=None,
                 actions=actions,
                 next_observations=next_obs,
                 rewards=reward,
-                masks=1.0 - done,
-                dones=done,
+                masks=1.0 - float(terminated),
+                dones=float(done),
                 task_id=task_id,
             )
             if 'grasp_penalty' in info:
@@ -225,7 +227,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, pipeline=None,
                 demo_transitions.append(copy.deepcopy(transition))
 
             obs = next_obs
-            if done or truncated:
+            if done:
                 info["episode"]["intervention_count"] = intervention_count
                 info["episode"]["intervention_steps"] = intervention_steps
                 stats = {"environment": info}  # send stats to the learner to log

@@ -52,7 +52,9 @@ def main(_):
     while success_count < success_needed:
         actions = np.zeros(env.action_space.sample().shape)
         actions, _= env.action(actions)
-        next_obs, rew, done, truncated, info = env.step(actions)
+        next_obs, rew, terminated, truncated, info = env.step(actions)
+        # qc-style episode boundary (terminated OR truncated)
+        done = bool(terminated or truncated)
 
         # 采集每一步，done 的最后一步也要保存
         returns += rew
@@ -64,8 +66,11 @@ def main(_):
                 actions=actions,
                 next_observations=next_obs,
                 rewards=rew,
-                masks=1.0 - done,
-                dones=done,
+                # TD bootstrap mask: only zero out V(s') when truly terminated.
+                # Truncated steps keep mask=1 so the bootstrap is preserved.
+                masks=1.0 - float(terminated),
+                # Episode boundary flag (qc semantics: terminals = done).
+                dones=float(done),
                 task_id=0,
             )
         )
@@ -73,8 +78,9 @@ def main(_):
         pbar.set_description(f"采集中 | Return: {returns:.2f} | 步数: {len(trajectory)}")
 
         obs = next_obs
-        
-        # 处理 episode 结束：Enter 触发 done，HumanClassifierWrapper 已问过 Success?
+
+        # 处理 episode 结束：End 键 -> terminated；max_episode_length -> truncated。
+        # 两种情况下 HumanClassifierWrapper 都已经问过 Success? 并把 reward 改写为 +1 / C_FAIL。
         if done and len(trajectory) > 0:
             if info.get("succeed", False):
                 for transition in trajectory:
@@ -87,7 +93,7 @@ def main(_):
                     failure_transitions.append(copy.deepcopy(transition))
                 fail_count += 1
                 print(f"\n✗ 轨迹失败，已保存到失败经验池 (共 {len(failure_transitions)} 条)")
-            
+
             trajectory = []
             returns = 0
             obs, info = env.reset()

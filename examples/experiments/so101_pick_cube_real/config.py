@@ -74,6 +74,14 @@ class EnvConfig(DefaultSo101Config):
     DISPLAY_SIZE = (480, 480)  # 每个相机的显示尺寸 (width, height)
     RESET_STEPS = 40
 
+    # ---- Reward design ----
+    # Failure reward at the terminal step. Should satisfy
+    # |C_FAIL| > MAX_EPISODE_LENGTH * |reward_bias| (typically 1) so that
+    # early-terminating into "fail" is strictly worse than running long
+    # and failing, eliminating the reward-hacking incentive introduced by
+    # the per-step reward bias used in training.
+    C_FAIL: float = -1000.0
+
 
 # ======================================================================
 #  Training configuration
@@ -125,6 +133,6 @@ class TrainConfig(DefaultTrainingConfig):
 
         if classifier:
             # 真人录制 demo 时用人标注成功/失败，不用 ML classifier
-            env = HumanClassifierWrapper(env)
+            env = HumanClassifierWrapper(env, c_fail=env_config.C_FAIL)
 
         return env

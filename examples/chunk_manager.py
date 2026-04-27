@@ -19,7 +19,8 @@ Example usage:
     while not done:
         action = chunk_manager.get_action(agent, obs, rng)
         action_denorm = pipeline.denormalize_action(action)
-        next_obs, reward, done, truncated, info = env.step(action_denorm)
+        next_obs, reward, terminated, truncated, info = env.step(action_denorm)
+        done = bool(terminated or truncated)
         obs = next_obs
         if done:
             chunk_manager.reset()
@@ -164,9 +165,9 @@ class BaseChunkManager(ABC):
                 seed=rng,
                 **agent_kwargs
             )
-        print(f"chunk_sample_time={time.time()-start_time}")
+        #print(f"chunk_sample_time={time.time()-start_time}")
         actions = jax.device_get(actions)
-        print(f"device_get(actions)_time={time.time()-start_time}")
+        #print(f"device_get(actions)_time={time.time()-start_time}")
         
         # Handle batched vs unbatched output
         if actions.ndim == 3:
@@ -175,7 +176,7 @@ class BaseChunkManager(ABC):
         elif actions.ndim == 1:
             # Single action, reshape to (1, action_dim)
             actions = actions[np.newaxis, :]
-        print(f"chunk_return_time={time.time()-start_time}")
+        #print(f"chunk_return_time={time.time()-start_time}")
         
         return np.asarray(actions)
 
