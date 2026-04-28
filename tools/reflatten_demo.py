@@ -315,9 +315,33 @@ def main():
     if not transitions:
         sys.exit("No transitions found in input pkl.")
 
-    # ---- self-check: gym vs ours --------------------------------------------
+    # ---- upfront dim check on a sample --------------------------------------
     sample_state = np.asarray(transitions[0]["observations"]["state"])
     print(f"Old state shape: {sample_state.shape}, dtype={sample_state.dtype}")
+
+    actual_dim = sample_state.shape[-1]
+    expected_old_dim = sum(dims[k] for k in old_keys)
+    expected_new_dim = sum(dims[k] for k in new_keys)
+
+    if actual_dim != expected_old_dim:
+        # Friendly diagnostics: detect the common "demo is already converted"
+        # case and the "wrong --old_keys" case.
+        if actual_dim == expected_new_dim:
+            sys.exit(
+                f"State last-dim is already {actual_dim} which equals "
+                f"sum(--new_keys dims). The demo was probably recorded with "
+                f"the new proprio_keys already (no joint_delta in it).\n"
+                f"=> No conversion needed. Use the source demo as-is."
+            )
+        sys.exit(
+            f"State last-dim mismatch: got {actual_dim}, expected "
+            f"{expected_old_dim} = sum of --old_keys dims for "
+            f"{sorted(old_keys)}.\n"
+            f"=> Either --old_keys / --dim are wrong, or this demo was "
+            f"recorded with a different proprio_keys layout."
+        )
+
+    # ---- self-check: gym vs ours --------------------------------------------
     sd_sample = split_state(sample_state, old_keys, dims)
     verify_with_gym({k: sd_sample[k] for k in new_keys}, new_keys, dims)
     print("Gym flatten self-check: OK")

@@ -27,6 +27,16 @@ from examples.experiments.config import DefaultTrainingConfig
 
 
 # ======================================================================
+#  Optional third camera switch
+# ======================================================================
+# 通过环境变量打开/关闭第三个相机（/dev/video6）：
+#   export SO101_USE_SIDE_CAM=1   # 启用
+#   unset  SO101_USE_SIDE_CAM     # 或设为 0 关闭（默认）
+# 启用时 EnvConfig.CAMERAS 与 TrainConfig.image_keys/classifier_keys 都会自动联动。
+USE_SIDE_CAM = bool(int(os.environ.get("SO101_USE_SIDE_CAM", "0")))
+
+
+# ======================================================================
 #  Environment configuration
 # ======================================================================
 
@@ -46,10 +56,18 @@ class EnvConfig(DefaultSo101Config):
 
     # ---- Cameras ----
     # Two OpenCV cameras.  Use `v4l2-ctl --list-devices` to find device IDs.
+    # 第三路相机 "side" (/dev/video6) 通过 SO101_USE_SIDE_CAM 环境变量按需启用。
     CAMERAS = {
         "front": {"device_id": 0, "dim": (640, 480), "fps": 30},
         "wrist": {"device_id": 2, "dim": (640, 480), "fps": 30},
     }
+    if USE_SIDE_CAM:
+        CAMERAS["side"] = {
+            "device_id": "/dev/video4",
+            "dim": (1280, 720),
+            "fps": 30,
+        }
+
     IMAGE_CROP = {
         # "wrist_1": lambda img: img[100:400, 150:550],
         # "wrist_2": lambda img: img[100:400, 150:550],
@@ -88,8 +106,9 @@ class EnvConfig(DefaultSo101Config):
 # ======================================================================
 
 class TrainConfig(DefaultTrainingConfig):
-    image_keys = ["front", "wrist"]
-    classifier_keys = ["front", "wrist"]
+    # image_keys / classifier_keys 必须与 EnvConfig.CAMERAS 的 key 集合一致。
+    image_keys = ["front", "wrist"] + (["side"] if USE_SIDE_CAM else [])
+    classifier_keys = ["front", "wrist"] + (["side"] if USE_SIDE_CAM else [])
     #proprio_keys = ["joint_pos", "joint_delta"]
     proprio_keys = ["joint_pos"]
 

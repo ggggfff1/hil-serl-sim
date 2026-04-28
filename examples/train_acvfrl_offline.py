@@ -61,7 +61,7 @@ flags.DEFINE_integer("seed", 42, "Random seed.")
 flags.DEFINE_string("checkpoint_path", None, "Path to save/load checkpoints.")
 flags.DEFINE_string("demo_path", None, "Directory containing demo .pkl files.")
 flags.DEFINE_integer("eval_n_trajs", 0, "Number of trajectories to evaluate (0 = train mode).")
-flags.DEFINE_integer("train_steps", 50000, "Number of training steps.")
+flags.DEFINE_integer("train_steps", 100000, "Number of training steps.")
 flags.DEFINE_boolean("save_video", False, "Save video of the evaluation.")
 
 flags.DEFINE_integer("chunk_size", 32, "Action chunk size (horizon).")
