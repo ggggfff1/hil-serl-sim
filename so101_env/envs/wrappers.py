@@ -1,9 +1,16 @@
 """Wrappers for the real SO-101 environment.
 
-KeyBoardIntervention  – pynput-based human control for 6 joints
+KeyBoardIntervention   – pynput-based human control for 6 joints
 HumanClassifierWrapper – ask the operator to judge success
+EEActionWrapper        – expose a 7-D world-frame EE action space; converts
+                         to 6-D joint targets via IK before stepping the
+                         underlying joint-space env.
 """
+import math
 import time
+import warnings
+from typing import Optional
+
 import numpy as np
 import gymnasium as gym
 
@@ -534,3 +541,278 @@ class HumanClassifierWrapper(gym.Wrapper):
         obs, info = self.env.reset(**kwargs)
         info["succeed"] = False
         return obs, info
+
+
+# ======================================================================
+#  End-effector action wrapper (7-D world-frame -> 6-D joint via IK)
+# ======================================================================
+
+class EEActionWrapper(gym.Wrapper):
+    """Wrap a joint-space SO-101 env so the policy controls it in world EE.
+
+    Action layout (outer): ``[x, y, z, roll, pitch, yaw, gripper]`` (7-D).
+    The first 6 entries are the world-frame TCP pose (matches
+    :func:`so101_env.kinematics.compute_world_pose`); the last entry is the
+    gripper joint target in radians.
+
+    The wrapper converts every step's EE action to a 6-D joint target via:
+
+    1. ``j0 = atan2(y, x)`` — base rotation (chain x-axis aligned with
+       target xy, matching ILStudio's convention).  Falls back to the
+       previous successful command (or current joint_pos) when ``r_xy < 1e-3``.
+    2. Compose ``T_local = Rz(-j0) @ T_world`` and run
+       :func:`so101_env.kinematics.lerobot_IK` on the 4-DOF arm chain in
+       the chain-local frame.
+    3. Stack ``[j0, q_arm, gripper]`` (6-D) and clip to the env's joint
+       limits.
+
+    On IK failure / joint-limit violation the wrapper holds the previous
+    successful joint cmd (only the gripper is updated).  The first few
+    failures emit a warning to aid debugging.
+
+    Parameters
+    ----------
+    env : gym.Env
+        The underlying joint-space env (must expose ``_qpos_min/_qpos_max``
+        e.g. :class:`So101Env` / :class:`So101LeaderEnv`).
+    ee_action_low, ee_action_high : (7,) array-like
+        Bounds of the 7-D EE action space (used to define
+        ``self.action_space``).  These are typically ``cfg.EE_ACTION_LOW/HIGH``.
+    fast_ik : bool, default True
+        Forwarded to :func:`lerobot_IK`'s ``fast_mode``.
+
+    Notes
+    -----
+    The wrapper is **stateful**: it caches the last successful joint
+    command as the IK seed and as the hold-previous fallback.  Call
+    :meth:`reset` (or just go through ``env.reset()``) to clear it.
+    """
+
+    _MAX_WARN = 8
+
+    def __init__(
+        self,
+        env: gym.Env,
+        ee_action_low,
+        ee_action_high,
+        fast_ik: bool = True,
+        pos_err_threshold: float = 0.02,
+        rot_err_threshold: float = 0.4,
+    ):
+        super().__init__(env)
+
+        ee_low = np.asarray(ee_action_low, dtype=np.float32)
+        ee_high = np.asarray(ee_action_high, dtype=np.float32)
+        if ee_low.shape != (7,) or ee_high.shape != (7,):
+            raise ValueError(
+                "EEActionWrapper requires 7-D EE bounds, got "
+                f"low.shape={ee_low.shape}, high.shape={ee_high.shape}"
+            )
+        self.ee_action_low = ee_low
+        self.ee_action_high = ee_high
+        self.fast_ik = bool(fast_ik)
+        # SO-101 only has 4 arm DOF for a 6-DOF target pose -> LM is a
+        # least-squares solver; ``success=True`` (residual < 5e-3) is
+        # usually not achievable for off-manifold policy outputs.
+        # Instead we accept the LM solution iff actual FK residual is
+        # within these thresholds (and the joints are in-limit).
+        self.pos_err_threshold = float(pos_err_threshold)
+        self.rot_err_threshold = float(rot_err_threshold)
+
+        base_env = env
+        while hasattr(base_env, "env"):
+            base_env = base_env.env
+        if not hasattr(base_env, "_qpos_min") or not hasattr(base_env, "_qpos_max"):
+            raise AttributeError(
+                "EEActionWrapper requires the unwrapped env to expose "
+                "`_qpos_min` and `_qpos_max` (e.g. So101Env)."
+            )
+        self._base_env = base_env
+        self.joint_low = np.asarray(base_env._qpos_min, dtype=np.float32)
+        self.joint_high = np.asarray(base_env._qpos_max, dtype=np.float32)
+
+        # Override the action space to the 7-D EE Box.
+        self.action_space = gym.spaces.Box(
+            low=self.ee_action_low,
+            high=self.ee_action_high,
+            dtype=np.float32,
+        )
+
+        self._last_joint_cmd: Optional[np.ndarray] = None
+        self._n_warn = 0
+
+    # ------------------------------------------------------------------
+    #  Helpers
+    # ------------------------------------------------------------------
+
+    def _read_current_joint(self) -> np.ndarray:
+        """Best-effort current joint position (radians)."""
+        if hasattr(self._base_env, "_target_qpos") \
+                and self._base_env._target_qpos is not None:
+            return np.asarray(self._base_env._target_qpos, dtype=np.float32)
+        if hasattr(self._base_env, "_read_joint_positions"):
+            try:
+                return self._base_env._read_joint_positions().astype(np.float32)
+            except Exception:
+                pass
+        return np.zeros(6, dtype=np.float32)
+
+    def _hold_previous(self, gripper: float) -> np.ndarray:
+        if self._last_joint_cmd is not None:
+            fb = self._last_joint_cmd.copy()
+        else:
+            fb = self._read_current_joint().copy()
+        fb[5] = gripper
+        fb = np.clip(fb, self.joint_low, self.joint_high).astype(np.float32)
+        self._last_joint_cmd = fb.copy()
+        return fb
+
+    def ee_to_joint(self, ee_action: np.ndarray) -> np.ndarray:
+        """Convert a 7-D EE action to a 6-D joint cmd (with hold-previous fallback).
+
+        Public so that record_demos / tests can reuse the exact same
+        conversion the wrapper applies during ``step``.
+        """
+        from so101_env.kinematics import lerobot_IK, compute_world_pose
+        from scipy.spatial.transform import Rotation as _Rot
+
+        ee = np.asarray(ee_action, dtype=np.float64).flatten()
+        if ee.shape[0] != 7:
+            raise ValueError(
+                f"EEActionWrapper.ee_to_joint expects 7-D EE action, got shape "
+                f"{ee.shape}"
+            )
+
+        x, y, z = float(ee[0]), float(ee[1]), float(ee[2])
+        roll, pitch, yaw_world = float(ee[3]), float(ee[4]), float(ee[5])
+        gripper = float(ee[6])
+
+        # ---- pick base yaw j0 ----
+        r_xy = math.sqrt(x * x + y * y)
+        if r_xy > 1e-3:
+            j0 = math.atan2(y, x)
+        elif self._last_joint_cmd is not None:
+            j0 = float(self._last_joint_cmd[0])
+        else:
+            j0 = float(self._read_current_joint()[0])
+
+        # ---- world pose -> chain-local pose ----
+        cj, sj = math.cos(-j0), math.sin(-j0)
+        Rz_neg = np.array(
+            [[cj, -sj, 0.0],
+             [sj,  cj, 0.0],
+             [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        t_local = Rz_neg @ np.array([x, y, z], dtype=np.float64)
+        R_world = _Rot.from_euler("xyz", [roll, pitch, yaw_world]).as_matrix()
+        R_local = Rz_neg @ R_world
+        local_rpy = _Rot.from_matrix(R_local).as_euler("xyz")
+        local_pose = np.concatenate([t_local, local_rpy], axis=-1)
+
+        # ---- IK seed: prefer last commanded arm joints, else current ----
+        if self._last_joint_cmd is not None:
+            seed = self._last_joint_cmd[1:5].astype(np.float64)
+        else:
+            seed = self._read_current_joint()[1:5].astype(np.float64)
+
+        q_arm, _lm_success = lerobot_IK(seed, local_pose, fast_mode=self.fast_ik)
+
+        raw_proposed = np.concatenate(
+            [[j0], q_arm, [gripper]], axis=0
+        ).astype(np.float32)
+
+        # The kinematic chain's ``qlim`` is wider than the *wrapper's*
+        # safe operating limits (e.g. chain allows j1 down to -3.14158
+        # while the wrapper's lower bound is -3.1).  Clip first to the
+        # wrapper limits and judge feasibility purely by the FK residual
+        # of the *clipped* joints.  This way a tiny clip-induced shift
+        # is fine if FK is still close, while a clip that drags the
+        # joints far from the IK optimum is caught by the residual
+        # check.  All-in-one criterion → no more "joint limit violated"
+        # warnings for sub-degree overshoots.
+        proposed = np.clip(
+            raw_proposed, self.joint_low, self.joint_high
+        ).astype(np.float32)
+
+        # SO-101 has only 4 arm DOFs for a 6-DOF target, so LM
+        # ``success`` is usually False even when the LM solution is the
+        # closest reachable joint config.  Use the actual FK residual
+        # (in world frame) as the ground-truth feasibility test.
+        achieved_world = compute_world_pose(
+            np.asarray(proposed[:5], dtype=np.float64)
+        )
+        pos_err = float(np.linalg.norm(achieved_world[:3] - np.array([x, y, z])))
+        achieved_R = _Rot.from_euler("xyz", achieved_world[3:6]).as_matrix()
+        R_diff = R_world @ achieved_R.T
+        cos_angle = (np.trace(R_diff) - 1.0) / 2.0
+        rot_err = float(np.arccos(np.clip(cos_angle, -1.0, 1.0)))
+
+        too_far = (
+            pos_err > self.pos_err_threshold
+            or rot_err > self.rot_err_threshold
+            or not np.all(np.isfinite(proposed))
+        )
+
+        if too_far:
+            if self._n_warn < self._MAX_WARN:
+                warnings.warn(
+                    f"[EEActionWrapper] IK residual too large "
+                    f"(pos_err={pos_err:.4f}m, rot_err={rot_err:.3f}rad); "
+                    f"holding previous joint cmd. "
+                    f"raw_proposed={raw_proposed.tolist()} "
+                    f"clipped={proposed.tolist()} target_world="
+                    f"({x:.3f},{y:.3f},{z:.3f},"
+                    f"{roll:.3f},{pitch:.3f},{yaw_world:.3f})"
+                )
+                self._n_warn += 1
+            return self._hold_previous(gripper)
+
+        self._last_joint_cmd = proposed.copy()
+        return proposed
+
+    @staticmethod
+    def joint_to_ee(joint_action: np.ndarray) -> np.ndarray:
+        """Convert a 6-D joint action to 7-D world-frame EE action.
+
+        Pure FK (no caching).  Useful for record_demos to compute an EE
+        copy of the leader's joint-space action.
+        """
+        from so101_env.kinematics import compute_world_pose
+
+        a = np.asarray(joint_action, dtype=np.float32).flatten()
+        if a.shape[0] != 6:
+            raise ValueError(
+                "EEActionWrapper.joint_to_ee expects 6-D joint action, got shape "
+                f"{a.shape}"
+            )
+        tcp_pose = compute_world_pose(a[:5]).astype(np.float32)
+        return np.concatenate([tcp_pose, a[5:6]], axis=-1).astype(np.float32)
+
+    # ------------------------------------------------------------------
+    #  gym.Wrapper interface
+    # ------------------------------------------------------------------
+
+    def step(self, action):
+        joint_cmd = self.ee_to_joint(action)
+        obs, rew, terminated, truncated, info = self.env.step(joint_cmd)
+
+        # If a downstream wrapper (e.g. SO101LeaderIntervention) replaced
+        # our IK output with a different joint cmd, sync ``_last_joint_cmd``
+        # to that real cmd.  Otherwise the next step's IK seed would be
+        # the discarded ``joint_cmd`` rather than the joints the robot is
+        # actually at, which can push IK out of its convergence basin.
+        intervene_joint = info.get("intervene_action") if isinstance(info, dict) else None
+        if intervene_joint is not None:
+            arr = np.asarray(intervene_joint, dtype=np.float32).flatten()
+            if arr.shape == (6,):
+                self._last_joint_cmd = np.clip(
+                    arr, self.joint_low, self.joint_high
+                ).astype(np.float32)
+
+        return obs, rew, terminated, truncated, info
+
+    def reset(self, **kwargs):
+        self._last_joint_cmd = None
+        self._n_warn = 0
+        return self.env.reset(**kwargs)

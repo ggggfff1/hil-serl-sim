@@ -32,6 +32,11 @@ from typing import Dict
 
 from so101_env.camera.opencv_capture import OpenCVCapture
 from so101_env.camera.video_capture import VideoCapture
+from so101_env.kinematics import (
+    compute_world_pose,
+    default_robot,
+    world_pose_delta,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +148,48 @@ class DefaultSo101Config:
     # incentive when a per-step bias is added during training.
     C_FAIL: float = -1000.0
 
+    # ---- TCP (end-effector) observation ----
+    # When True, ``_get_obs()`` augments the state dict with ``tcp_pose``
+    # (6-D world-frame pose computed from joint_pos) and ``tcp_delta``
+    # (wrap-around-safe step difference).  Set False to keep the legacy
+    # joint-only observation for backward compatibility with existing
+    # checkpoints.
+    INCLUDE_TCP_OBS: bool = True
+    # NOTE: ``TCP_POSE_LOW/HIGH`` are intentionally aligned with the
+    # learner's EE action bounds (see ``EE_ACTION_LOW/HIGH`` below) so
+    # that the policy's input ``tcp_pose`` and output EE action share the
+    # same Box.  ``gym.spaces.Box`` is declarative — runtime values are
+    # not clipped against it — so a slightly loose realisation of the FK
+    # output is OK.  Override in experiment config if you need a wider
+    # workspace.
+    TCP_POSE_LOW: np.ndarray = np.asarray(
+        [-0.35, -0.35, -0.05, -np.pi, -np.pi, -np.pi], dtype=np.float32
+    )
+    TCP_POSE_HIGH: np.ndarray = np.asarray(
+        [0.35, 0.35, 0.35, np.pi, np.pi, np.pi], dtype=np.float32
+    )
+    # Per-step max delta for tcp_delta box (rough; only used to define the
+    # observation space, not enforced at runtime).
+    TCP_DELTA_LIMIT: np.ndarray = np.asarray(
+        [0.1, 0.1, 0.1, np.pi / 2, np.pi / 2, np.pi / 2], dtype=np.float32
+    )
+
+    # ---- EE action box (7-D, used by data_pipeline ee_absolute mode) ----
+    # ``[x, y, z, roll, pitch, yaw, gripper]``.  The pose part matches
+    # ``TCP_POSE_LOW/HIGH`` so policy input and output share the same
+    # Box.  The gripper part matches the joint-5 limits (last entry of
+    # ``JOINT_LIMITS_LOW/HIGH``).  Read by
+    # :func:`examples.data_pipeline.build_pipeline` in ``ee_absolute``
+    # mode; the env's own ``action_space`` (joint 6-D) is unaffected.
+    EE_ACTION_LOW: np.ndarray = np.asarray(
+        [-0.35, -0.35, -0.05, -np.pi, -np.pi, -np.pi, -0.15],
+        dtype=np.float32,
+    )
+    EE_ACTION_HIGH: np.ndarray = np.asarray(
+        [0.35, 0.35, 0.35, np.pi, np.pi, np.pi, 1.5],
+        dtype=np.float32,
+    )
+
 
 # ---------------------------------------------------------------------------
 #  Gym environment
@@ -203,6 +250,13 @@ class So101Env(gym.Env):
         self.curr_path_length = 0
         self._closed = False
 
+        # ---- Forward kinematics (for tcp_pose / tcp_delta in observation) ----
+        # The kinematic chain is shared and stateless, so it is safe to use
+        # the process-wide singleton.
+        self._include_tcp_obs = bool(getattr(config, "INCLUDE_TCP_OBS", True))
+        self._kin = default_robot() if self._include_tcp_obs else None
+        self._prev_tcp_pose: np.ndarray | None = None
+
         # Motor names (must match lerobot SO101Follower order)
         self._motor_names = [
             "shoulder_pan", "shoulder_lift", "elbow_flex",
@@ -214,16 +268,27 @@ class So101Env(gym.Env):
 
         # ---- Observation space (matches sim) ----
         max_delta = self._action_scale
-        state_space = gym.spaces.Dict(
-            {
-                "joint_pos": gym.spaces.Box(
-                    low=self._qpos_min, high=self._qpos_max, dtype=np.float32
-                ),
-                "joint_delta": gym.spaces.Box(
-                    low=-max_delta, high=max_delta, dtype=np.float32
-                ),
-            }
-        )
+        state_dict = {
+            "joint_pos": gym.spaces.Box(
+                low=self._qpos_min, high=self._qpos_max, dtype=np.float32
+            ),
+            "joint_delta": gym.spaces.Box(
+                low=-max_delta, high=max_delta, dtype=np.float32
+            ),
+        }
+        if self._include_tcp_obs:
+            tcp_low = np.asarray(config.TCP_POSE_LOW, dtype=np.float32)
+            tcp_high = np.asarray(config.TCP_POSE_HIGH, dtype=np.float32)
+            tcp_delta_limit = np.asarray(
+                config.TCP_DELTA_LIMIT, dtype=np.float32
+            )
+            state_dict["tcp_pose"] = gym.spaces.Box(
+                low=tcp_low, high=tcp_high, dtype=np.float32
+            )
+            state_dict["tcp_delta"] = gym.spaces.Box(
+                low=-tcp_delta_limit, high=tcp_delta_limit, dtype=np.float32
+            )
+        state_space = gym.spaces.Dict(state_dict)
         self.observation_space = gym.spaces.Dict(
             {
                 "state": state_space,
@@ -500,6 +565,7 @@ class So101Env(gym.Env):
 
         self.curr_path_length = 0
         self._prev_qpos = None
+        self._prev_tcp_pose = None
         self._target_qpos = None
 
         if not self.fake_env:
@@ -543,6 +609,26 @@ class So101Env(gym.Env):
             joint_delta = (joint_pos - self._prev_qpos).astype(np.float32)
         self._prev_qpos = joint_pos.copy()
 
+        state = {
+            "joint_pos": joint_pos,
+            "joint_delta": joint_delta,
+        }
+
+        # ---- TCP (end-effector) pose & delta in world frame ----
+        if self._include_tcp_obs:
+            tcp_pose = compute_world_pose(joint_pos, self._kin).astype(
+                np.float32
+            )
+            if self._prev_tcp_pose is None:
+                tcp_delta = np.zeros(6, dtype=np.float32)
+            else:
+                tcp_delta = world_pose_delta(
+                    tcp_pose, self._prev_tcp_pose
+                ).astype(np.float32)
+            self._prev_tcp_pose = tcp_pose.copy()
+            state["tcp_pose"] = tcp_pose
+            state["tcp_delta"] = tcp_delta
+
         if self.fake_env:
             images = {
                 key: np.zeros((128, 128, 3), dtype=np.uint8)
@@ -553,10 +639,7 @@ class So101Env(gym.Env):
 
         return copy.deepcopy(
             {
-                "state": {
-                    "joint_pos": joint_pos,
-                    "joint_delta": joint_delta,
-                },
+                "state": state,
                 "images": images,
             }
         )

@@ -104,12 +104,14 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, pipeline=None,
 
         for episode in range(FLAGS.eval_n_trajs):
             obs, _ = env.reset()
+            pipeline.reset_actor_state()
             done = False
             start_time = time.time()
             while not done:
                 sampling_rng, key = jax.random.split(sampling_rng)
+                norm_obs = pipeline.normalize_obs(obs)
                 actions = agent.sample_actions(
-                    observations=jax.device_put(obs),
+                    observations=jax.device_put(norm_obs),
                     argmax=False,
                     seed=key
                 )
@@ -164,6 +166,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, pipeline=None,
     demo_transitions = []
 
     obs, _ = env.reset()
+    pipeline.reset_actor_state()
     done = False
 
     # training loop
@@ -182,8 +185,9 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, pipeline=None,
                 actions = env.action_space.sample()
             else:
                 sampling_rng, key = jax.random.split(sampling_rng)
+                norm_obs = pipeline.normalize_obs(obs)
                 actions = agent.sample_actions(
-                    observations=jax.device_put(obs),
+                    observations=jax.device_put(norm_obs),
                     seed=key,
                     argmax=False,
                 )
@@ -239,6 +243,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, pipeline=None,
                 already_intervened = False
                 client.update()
                 obs, _ = env.reset()
+                pipeline.reset_actor_state()
 
         if step > 0 and config.buffer_period > 0 and step % config.buffer_period == 0:
             buffer_path = os.path.join(FLAGS.checkpoint_path, "buffer")
@@ -452,7 +457,8 @@ def main(_):
     env = RecordEpisodeStatistics(env)
 
     # ---- Build data pipeline ----
-    pipeline = build_pipeline(env, config, action_mode=FLAGS.action_mode)
+    action_mode = getattr(config, "action_mode", FLAGS.action_mode)
+    pipeline = build_pipeline(env, config, action_mode=action_mode)
 
     # Normalised spaces for the agent & replay buffers
     norm_action_space = pipeline.get_action_space(env.action_space)

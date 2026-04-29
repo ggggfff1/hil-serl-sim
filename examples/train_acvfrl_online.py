@@ -155,6 +155,7 @@ def actor(agent, data_store, env, sampling_rng,
 
         for episode in range(FLAGS.eval_n_trajs):
             obs, _ = env.reset()
+            pipeline.reset_actor_state()
             done = False
             start_time = time.time()
 
@@ -163,14 +164,15 @@ def actor(agent, data_store, env, sampling_rng,
 
             while not done:
                 sampling_rng, key = jax.random.split(sampling_rng)
+                norm_obs = pipeline.normalize_obs(obs)
 
                 if chunk_manager is not None:
                     actions = chunk_manager.get_action(
-                        agent, jax.device_put(obs), key, **sample_kwargs
+                        agent, jax.device_put(norm_obs), key, **sample_kwargs
                     )
                 else:
                     actions = agent.sample_actions(
-                        observations=jax.device_put(obs),
+                        observations=jax.device_put(norm_obs),
                         seed=key,
                         **sample_kwargs,
                     )
@@ -228,6 +230,7 @@ def actor(agent, data_store, env, sampling_rng,
     demo_transitions = []
 
     obs, _ = env.reset()
+    pipeline.reset_actor_state()
     done = False
 
     if chunk_manager is not None:
@@ -248,14 +251,15 @@ def actor(agent, data_store, env, sampling_rng,
                 actions = env.action_space.sample()
             else:
                 sampling_rng, key = jax.random.split(sampling_rng)
+                norm_obs = pipeline.normalize_obs(obs)
 
                 if chunk_manager is not None:
                     actions = chunk_manager.get_action(
-                        agent, jax.device_put(obs), key, **sample_kwargs
+                        agent, jax.device_put(norm_obs), key, **sample_kwargs
                     )
                 else:
                     actions = agent.sample_actions(
-                        observations=jax.device_put(obs),
+                        observations=jax.device_put(norm_obs),
                         seed=key,
                         **sample_kwargs,
                     )
@@ -318,6 +322,7 @@ def actor(agent, data_store, env, sampling_rng,
                 already_intervened = False
                 client.update()
                 obs, _ = env.reset()
+                pipeline.reset_actor_state()
                 if chunk_manager is not None:
                     chunk_manager.reset()
 
@@ -476,7 +481,8 @@ def main(_):
         )
     env = RecordEpisodeStatistics(env)
 
-    pipeline = build_pipeline(env, config, action_mode=FLAGS.action_mode)
+    action_mode = getattr(config, "action_mode", FLAGS.action_mode)
+    pipeline = build_pipeline(env, config, action_mode=action_mode)
 
     if FLAGS.reward_bias != 0.0:
         # NOTE: ``reward_bias`` MUST be applied per-step *before* the chunk

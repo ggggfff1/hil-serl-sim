@@ -520,7 +520,8 @@ def main(_):
         )
     env = RecordEpisodeStatistics(env)
 
-    pipeline = build_pipeline(env, config, action_mode=FLAGS.action_mode)
+    action_mode = getattr(config, "action_mode", FLAGS.action_mode)
+    pipeline = build_pipeline(env, config, action_mode=action_mode)
 
     norm_obs_space = pipeline.get_obs_space(env.observation_space)
     norm_action_space = pipeline.get_action_space(env.action_space)

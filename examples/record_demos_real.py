@@ -24,11 +24,28 @@ FLAGS = flags.FLAGS
 flags.DEFINE_string("exp_name", None, "Name of experiment corresponding to folder.")
 flags.DEFINE_integer("successes_needed", 20, "Number of successful demos to collect.")
 flags.DEFINE_string("task", "default_task", "Task description string for this collection session.")
+flags.DEFINE_enum(
+    "action_format", "eef", ["joint", "eef", "both"],
+    "Which action format to write into the primary 'actions' field. "
+    "Both 'actions_joint' and 'actions_eef' are always saved alongside.",
+)
+
+
+def _joint_to_eef(joint_action):
+    """Best-effort 6-D joint -> 7-D world EE conversion."""
+    from so101_env.kinematics import compute_world_pose
+    a = np.asarray(joint_action, dtype=np.float32).flatten()
+    if a.shape[0] != 6:
+        return None
+    tcp_pose = compute_world_pose(a[:5]).astype(np.float32)
+    return np.concatenate([tcp_pose, a[5:6]], axis=-1).astype(np.float32)
 
 def main(_):
     assert FLAGS.exp_name in CONFIG_MAPPING, 'Experiment folder not found.'
     config = CONFIG_MAPPING[FLAGS.exp_name]()
-    env = config.get_environment(fake_env=False, save_video=False, classifier=True)
+    env = config.get_environment(
+        fake_env=False, save_video=False, classifier=True, record_mode=True,
+    )
     
     obs, info = env.reset()
     print("=" * 50)
@@ -60,10 +77,27 @@ def main(_):
         returns += rew
         if "intervene_action" in info:
             actions = info["intervene_action"]
+
+        # 同时计算 joint(6) 与 eef(7) 两种 action 表示，按 --action_format
+        # 选其一写入主字段。底层 env 在 record 模式下不会包 EEActionWrapper
+        # （见 TrainConfig.get_environment），leader 给的 actions 就是 6-D
+        # joint。
+        actions_joint = np.asarray(actions, dtype=np.float32).flatten()
+        actions_eef = _joint_to_eef(actions_joint)
+
+        if FLAGS.action_format == "joint":
+            primary_action = actions_joint
+        else:  # 'eef' or 'both'
+            primary_action = (
+                actions_eef if actions_eef is not None else actions_joint
+            )
+
         transition = copy.deepcopy(
             dict(
                 observations=obs,
-                actions=actions,
+                actions=primary_action,
+                actions_joint=actions_joint,
+                actions_eef=actions_eef,
                 next_observations=next_obs,
                 rewards=rew,
                 # TD bootstrap mask: only zero out V(s') when truly terminated.
@@ -107,13 +141,6 @@ def main(_):
     uuid = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     task_map = {0: FLAGS.task}
 
-    # 保存成功轨迹
-    success_dir = f"./demo_data/{FLAGS.exp_name}_success_{uuid}"
-    success_meta = build_metadata(
-        task=FLAGS.task, exp_name=FLAGS.exp_name,
-        total_episodes=success_count,
-        total_transitions=len(success_transitions),
-    )
     real_fps = getattr(env.unwrapped, "hz", 10)
     obs_horizon = getattr(env, "obs_horizon", 1)
 
@@ -123,9 +150,31 @@ def main(_):
 
     action_type = "absolute" if env_is_leader else "delta_normalized"
 
+    # State key layout (alphabetical Gym Dict.flatten order)
+    proprio_keys = sorted(getattr(config, "proprio_keys", []))
+    state_dim_dict = {}
+    if hasattr(env, "observation_space") and "state" in getattr(env.observation_space, "spaces", {}):
+        # Try to recover per-key dim from base env's un-flattened state Dict.
+        base_state_space = (
+            base_env.observation_space.spaces.get("state")
+            if hasattr(base_env, "observation_space") else None
+        )
+        if base_state_space is not None and hasattr(base_state_space, "spaces"):
+            for k in proprio_keys:
+                sub = base_state_space.spaces.get(k)
+                if sub is not None:
+                    state_dim_dict[k] = int(np.prod(sub.shape))
+
     env_extra = {
         "action_type": action_type,
         "env_class": base_env.__class__.__name__,
+        # ---- new format metadata ----
+        "format_version": "2.1",
+        "state_keys": proprio_keys,
+        "state_dims": state_dim_dict,
+        "action_format": FLAGS.action_format,
+        "actions_joint_dim": 6,
+        "actions_eef_dim": 7,
     }
     if action_scale is not None:
         env_extra["action_scale"] = action_scale.tolist()
@@ -137,7 +186,22 @@ def main(_):
         env_extra["joint_limits_low"] = qpos_min.tolist()
     if qpos_max is not None:
         env_extra["joint_limits_high"] = qpos_max.tolist()
+    ee_low = getattr(base_env.config if hasattr(base_env, "config") else None,
+                     "EE_ACTION_LOW", None)
+    ee_high = getattr(base_env.config if hasattr(base_env, "config") else None,
+                      "EE_ACTION_HIGH", None)
+    if ee_low is not None and ee_high is not None:
+        env_extra["ee_action_low"] = np.asarray(ee_low).tolist()
+        env_extra["ee_action_high"] = np.asarray(ee_high).tolist()
 
+    # 保存成功轨迹
+    success_dir = f"./demo_data/{FLAGS.exp_name}_success_{uuid}"
+    success_meta = build_metadata(
+        task=FLAGS.task, exp_name=FLAGS.exp_name,
+        total_episodes=success_count,
+        total_transitions=len(success_transitions),
+        extra=env_extra,
+    )
     ds_info = create_dataset_info(
         env=env, config=config, task=FLAGS.task,
         total_episodes=success_count,
@@ -159,10 +223,11 @@ def main(_):
             task=FLAGS.task, exp_name=FLAGS.exp_name,
             total_episodes=fail_count,
             total_transitions=len(failure_transitions),
+            extra=env_extra,
         )
         save_demo_dataset(
             failure_transitions, failure_dir,
-            metadata=failure_meta, task_map=task_map,
+            metadata=failure_meta, task_map=task_map, info=ds_info,
         )
         print(f"保存 {fail_count} 条失败轨迹到 {failure_dir}/")
 

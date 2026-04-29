@@ -344,7 +344,8 @@ def main(_):
     # Build data pipeline
     pipeline = None
     if FLAGS.use_pipeline:
-        pipeline = build_pipeline(env, config, action_mode=FLAGS.action_mode)
+        action_mode = getattr(config, "action_mode", FLAGS.action_mode)
+        pipeline = build_pipeline(env, config, action_mode=action_mode)
 
     # Load pkl data
     print_green("\nLoading pkl data...")

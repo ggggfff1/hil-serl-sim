@@ -147,6 +147,7 @@ def eval(env, agent, sampling_rng, pipeline=None, chunk_manager=None):
 
     for episode in range(FLAGS.eval_n_trajs):
         obs, _ = env.reset()
+        pipeline.reset_actor_state()
         done = False
         start_time = time.time()
         step_count = 0
@@ -157,14 +158,15 @@ def eval(env, agent, sampling_rng, pipeline=None, chunk_manager=None):
 
         while not done:
             sampling_rng, key = jax.random.split(sampling_rng)
+            norm_obs = pipeline.normalize_obs(obs)
 
             if chunk_manager is not None:
                 action = chunk_manager.get_action(
-                    agent, jax.device_put(obs), key, **sample_kwargs
+                    agent, jax.device_put(norm_obs), key, **sample_kwargs
                 )
             else:
                 actions = agent.sample_actions(
-                    observations=jax.device_put(obs),
+                    observations=jax.device_put(norm_obs),
                     seed=key,
                     **sample_kwargs,
                 )
@@ -302,7 +304,8 @@ def main(_):
         )
     env = RecordEpisodeStatistics(env)
 
-    pipeline = build_pipeline(env, config, action_mode=FLAGS.action_mode)
+    action_mode = getattr(config, "action_mode", FLAGS.action_mode)
+    pipeline = build_pipeline(env, config, action_mode=action_mode)
 
     if FLAGS.reward_bias != 0.0:
         # NOTE: ``reward_bias`` MUST be applied per-step *before* the chunk

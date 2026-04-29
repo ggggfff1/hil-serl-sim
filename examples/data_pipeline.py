@@ -10,6 +10,24 @@ at two points only:
 2. **Actor**  — ``denormalize_action`` converts the agent's normalised output
    back to the environment's native action space before ``env.step()``.
 
+EE-mode policy (``action_mode="ee_absolute"``)
+----------------------------------------------
+World-frame end-effector control is **not** implemented as a pipeline
+transform here.  Doing FK/IK inside the learner doubled training time
+because of the per-batch FK on every state and per-batch FK on every
+action.  Instead:
+
+* The *environment* exposes a 7-D EE action space directly via
+  :class:`so101_env.envs.wrappers.EEActionWrapper`, which performs IK at
+  actor frequency only.
+* The *replay buffer* stores 24-D ``state`` (joint_pos + joint_delta +
+  tcp_pose + tcp_delta, alphabetical flatten order) and 7-D EE actions
+  produced at collection time (or by
+  ``tools/migrate_transitions_to_eef.py`` for legacy joint-only data).
+
+The pipeline therefore needs to do **only** action normalization for EE
+mode, identical to the absolute-joint mode.
+
 Usage
 -----
 >>> pipeline = build_pipeline(env, config, action_mode="absolute")
@@ -23,15 +41,15 @@ Usage
 
 from __future__ import annotations
 
+import copy
 from abc import ABC
 from typing import List, Optional
 
 import gymnasium as gym
 import jax.numpy as jnp
 import numpy as np
-from flax.core import frozen_dict
 import flax.core as flax_core
-import copy
+from flax.core import frozen_dict
 
 # ======================================================================
 #  Base class
@@ -67,6 +85,18 @@ class Transform(ABC):
         return obs
 
     # --- jax (batched, used in the learner after sampling) ---
+
+    def forward_obs_jax(self, observations):
+        """Batched forward on JAX observation dicts.
+
+        ``observations`` is typically a (Frozen)Dict mapping keys
+        (``"state"``, image keys) to JAX arrays of shape ``(B, ...)``.
+
+        Default implementation is the identity; subclasses that need to
+        rewrite ``state`` (e.g. :class:`StateNormalizer`) should
+        override this.
+        """
+        return observations
 
     def forward_action_jax(self, action: jnp.ndarray, *,
                            observations=None) -> jnp.ndarray:
@@ -312,22 +342,77 @@ class DataPipeline:
         return action
 
     def denormalize_action(self, action, obs=None) -> np.ndarray:
-        """Accepts both np.ndarray and jnp.ndarray (auto-converts)."""
+        """Accepts both np.ndarray and jnp.ndarray (auto-converts).
+
+        ``obs`` should be the **raw** environment observation (i.e. the
+        same dict the env emits), not the post-``normalize_obs`` dict —
+        transforms like :class:`AbsoluteToDeltaTransform` read joint state
+        from it.
+        """
         action = np.asarray(action)
         for t in reversed(self.transforms):
             action = t.inverse_action(action, obs=obs)
         return action
 
+    def normalize_obs(self, obs):
+        """Apply each transform's ``forward_obs`` in pipeline order.
+
+        Call on the raw observation emitted by ``env.step()`` / ``reset()``
+        before passing it to the agent (which is built for the normalised
+        observation space).  Returns a *new* dict; ``obs`` is not mutated.
+        """
+        for t in self.transforms:
+            obs = t.forward_obs(obs)
+        return obs
+
+    def denormalize_obs(self, obs):
+        """Inverse of :meth:`normalize_obs` (each transform in reverse)."""
+        for t in reversed(self.transforms):
+            obs = t.inverse_obs(obs)
+        return obs
+
+    def reset_actor_state(self):
+        """Forget any per-episode state cached by transforms.
+
+        No transforms currently cache per-episode state, but this is kept
+        as a stable hook in case future transforms add stateful actor-side
+        caching.
+        """
+        for t in self.transforms:
+            reset_fn = getattr(t, "reset", None)
+            if callable(reset_fn):
+                reset_fn()
+
     # ------------------------------------------------------------------
     #  JAX batched — used in the **learner** after sampling
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _apply_forward_obs(transform, obs):
+        """Run ``transform.forward_obs_jax`` on a (Frozen)Dict of obs."""
+        if obs is None:
+            return obs
+        if isinstance(obs, frozen_dict.FrozenDict):
+            obs = flax_core.unfreeze(obs)
+        elif isinstance(obs, dict):
+            obs = dict(obs)
+        else:
+            return obs
+        return transform.forward_obs_jax(obs)
+
     def normalize_batch(self, batch):
         """Normalise a sampled batch (FrozenDict of JAX arrays) **in-place safe**.
 
-        Transforms ``batch["actions"]`` and ``batch["action_chunks"]`` (if present)
-        through the pipeline's forward path.
-        Returns a new FrozenDict with normalized actions.
+        Each transform is applied **in pipeline order** to:
+          - ``observations`` / ``next_observations`` via ``forward_obs_jax``
+          - ``actions`` via ``forward_action_jax`` (with obs context)
+          - ``action_chunks`` via ``forward_action_chunks_jax``
+          - ``rewards`` via ``forward_reward_jax``
+
+        Note that this means later transforms see the *post-transform*
+        state in their ``observations`` argument.  This is consistent
+        with the actor path where every transform applies forward in
+        order on the same single observation.
         """
         if self.is_identity:
             return batch
@@ -337,27 +422,33 @@ class DataPipeline:
         else:
             mutable = copy.deepcopy(dict(batch))
 
-        # --- single actions ---
-        if "actions" in mutable:
-            actions = mutable["actions"]
-            for t in self.transforms:
-                actions = t.forward_action_jax(
-                    actions, observations=mutable.get("observations")
-                )
-            mutable["actions"] = actions
+        obs = mutable.get("observations")
+        next_obs = mutable.get("next_observations")
+        actions = mutable.get("actions")
+        chunks = mutable.get("action_chunks")
+        rewards = mutable.get("rewards")
 
-        # --- action chunks: (batch, chunk_size, action_dim) ---
-        if "action_chunks" in mutable:
-            chunks = mutable["action_chunks"]
-            for t in self.transforms:
+        for t in self.transforms:
+            if obs is not None:
+                obs = self._apply_forward_obs(t, obs)
+            if next_obs is not None:
+                next_obs = self._apply_forward_obs(t, next_obs)
+            if actions is not None:
+                actions = t.forward_action_jax(actions, observations=obs)
+            if chunks is not None:
                 chunks = t.forward_action_chunks_jax(chunks, batch=mutable)
-            mutable["action_chunks"] = chunks
-
-        # --- rewards ---
-        if "rewards" in mutable:
-            rewards = mutable["rewards"]
-            for t in self.transforms:
+            if rewards is not None:
                 rewards = t.forward_reward_jax(rewards)
+
+        if obs is not None:
+            mutable["observations"] = obs
+        if next_obs is not None:
+            mutable["next_observations"] = next_obs
+        if actions is not None:
+            mutable["actions"] = actions
+        if chunks is not None:
+            mutable["action_chunks"] = chunks
+        if rewards is not None:
             mutable["rewards"] = rewards
 
         return frozen_dict.freeze(mutable)
@@ -391,7 +482,18 @@ def build_pipeline(
     Args:
         env: Wrapped gym environment (after SERLObsWrapper / ChunkingWrapper).
         config: Experiment ``TrainConfig`` instance.
-        action_mode: ``"absolute"`` or ``"delta"``.
+        action_mode: ``"absolute"``, ``"delta"`` or ``"ee_absolute"``.
+
+    Notes
+    -----
+    * ``"absolute"`` and ``"ee_absolute"`` are pipeline-equivalent: in both
+      cases the env exposes the right action space (joint-abs for
+      ``"absolute"``, world-frame EE-abs for ``"ee_absolute"`` — the
+      latter via :class:`so101_env.envs.wrappers.EEActionWrapper`) and
+      the pipeline's only job is action normalization to ``[-1, 1]``.
+    * ``"delta"`` adds a stateful :class:`AbsoluteToDeltaTransform` that
+      converts absolute joint actions to deltas relative to the current
+      ``joint_pos`` (read from ``observations["state"][joint_pos_slice]``).
 
     Returns:
         Configured :class:`DataPipeline`.
@@ -421,9 +523,20 @@ def build_pipeline(
         ))
         print(f"[Pipeline] action_mode=delta, max_delta={max_delta}, "
               f"joint_pos_slice={joint_pos_slice}")
+    elif action_mode == "ee_absolute":
+        # No in-pipeline FK/IK: the env is wrapped with
+        # ``EEActionWrapper`` (so ``env.action_space`` is already 7-D
+        # world-frame EE), and the replay buffer stores 7-D EE actions
+        # produced at collection time / by ``migrate_transitions_to_eef.py``.
+        # All this branch needs is action normalization (added below).
+        print(
+            "[Pipeline] action_mode=ee_absolute (env exposes 7-D EE action "
+            "space via EEActionWrapper; pipeline normalises to [-1, 1] only)"
+        )
     elif action_mode != "absolute":
         raise ValueError(
-            f"Unknown action_mode={action_mode!r}. Expected 'absolute' or 'delta'."
+            f"Unknown action_mode={action_mode!r}. Expected 'absolute', "
+            "'delta', or 'ee_absolute'."
         )
 
     transformed_space = pipeline.get_action_space(env.action_space)
