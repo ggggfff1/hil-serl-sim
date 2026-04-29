@@ -149,6 +149,7 @@ def populate_data_store(
         If a transition has no ``task_id`` field, assign this value.
         Only effective when the data store has a ``task_id`` column.
     """
+    import gc
     from serl_launcher.utils.demo_utils import load_demo_dataset
 
     if isinstance(demos_path, str):
@@ -162,15 +163,23 @@ def populate_data_store(
             for k, v in ds["metadata"].items():
                 data_store.metadata.setdefault(k, v)
 
-        for transition in transitions:
+        n = len(transitions)
+        for i in range(n):
+            transition = transitions[i]
             if default_task_id is not None:
                 transition.setdefault("task_id", default_task_id)
             if task_id_remap and "task_id" in transition:
                 old = int(transition["task_id"])
                 transition["task_id"] = task_id_remap.get(old, old)
             data_store.insert(transition)
+            # 释放该 transition 的 Python 引用，让其携带的 numpy 数组可以被 GC
+            # （insert 已把数据复制进 buffer 的预分配数组，Python 端不再需要保留）
+            transitions[i] = None
 
         print(f"Loaded {len(data_store)} transitions from {demo_path}.")
+        # 强制释放整个 shard 的 Python 对象，减小峰值内存
+        del transitions, ds
+        gc.collect()
     return data_store
 
 

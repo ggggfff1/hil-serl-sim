@@ -8,7 +8,7 @@ merge_data
 
 python ../../merge_datasets.py   --input_dirs=/home/zhang/robot/hil-serl-sim/examples/experiments/so101_pick_cube_real/demo_data/so101_pick_cube_real_success_2026-03-26_17-06-23   --input_dirs=/home/zhang/robot/hil-serl-sim/examples/experiments/so101_pick_cube_real/demo_data/so101_pick_cube_real_success_2026-03-26_17-14-08   --output_dir=/home/zhang/robot/hil-serl-sim/examples/experiments/so101_pick_cube_real/demo_data/so101_pick_cube_real_success_merged_2026-03-26
 
-python
+python ../../merge_datasets.py   --input_dirs=/home/zhang/robot/hil-serl-sim/examples/experiments/so101_pick_cube_real/demo_data/side_camera_stack_cube_0428_80   --input_dirs=/home/zhang/robot/hil-serl-sim/examples/experiments/so101_pick_cube_real/train_0428_side_stack_80/acvfrl_offline_cs32_resnet10_unet128256512_reward-1_bc10000.0_jpos2/buffer   --output_dir=/home/zhang/robot/hil-serl-sim/examples/experiments/so101_pick_cube_real/demo_data/side_camera_stack_cube_0429_mix
 
 train:
 

@@ -117,6 +117,9 @@ class TrainConfig(DefaultTrainingConfig):
     steps_per_update = 50
     encoder_type = "resnet-pretrained"
     setup_mode = "single-arm-fixed-gripper"
+    # 离线训练 demo 数 ~110k，调小容量避免预分配物理内存爆掉。
+    # 可通过环境变量覆盖：export SO101_REPLAY_CAPACITY=200000
+    replay_buffer_capacity = int(os.environ.get("SO101_REPLAY_CAPACITY", "120000"))
 
     def get_environment(
         self,
